@@ -19,9 +19,6 @@ import { pathSetup, readUserLoginShell } from "@t3tools/shared/shell";
 
 import * as DesktopCliShim from "./DesktopCliShim.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
-import { makeComponentLogger } from "./DesktopObservability.ts";
-
-const { logInfo, logWarning } = makeComponentLogger("desktop-cli-command");
 
 export class DesktopCliCommandError extends Schema.TaggedError<DesktopCliCommandError>()(
   "DesktopCliCommandError",
@@ -95,10 +92,6 @@ export const make = Effect.gen(function* () {
 
   const fail = (message: string) => new DesktopCliCommandError({ message });
   const exists = (target: string) => fs.exists(target).pipe(Effect.orElseSucceed(() => false));
-  // Read before this launch writes either one: an app that ran before left its launcher or
-  // settings. Its user may have removed t3 or chosen another, so only Settings installs there.
-  const freshInstall =
-    !(yield* exists(launcher)) && !(yield* exists(environment.desktopSettingsPath));
   const writableDirectory = (directory: string) =>
     fs.access(directory, { writable: true }).pipe(
       Effect.as(true),
@@ -445,51 +438,9 @@ export const make = Effect.gen(function* () {
     return yield* state;
   }).pipe(addToPathPermit.withPermits(1), Effect.withSpan("desktop.cliCommand.addToPath"));
 
-  const installOnFirstLaunch: DesktopCliCommand["Service"]["installOnFirstLaunch"] = Effect.gen(
-    function* () {
-      if (!environment.isPackaged || (yield* exists(firstLaunchMarker))) return;
-      // Mark first so a failed or removed install is never retried behind the user's back.
-      yield* fs.writeFileString(firstLaunchMarker, "");
-      if (!freshInstall) {
-        return yield* logInfo("left the t3 command to Settings on an existing install");
-      }
-      // Another T3 home's app owns the existing link; only Install in Settings may take it over.
-      const existing = Option.getOrUndefined(yield* installedAt);
-      if (existing !== undefined) {
-        const target = yield* fs.readLink(existing).pipe(Effect.option);
-        if (Option.getOrUndefined(target) !== launcher) {
-          return yield* logInfo("left another T3 Code app's t3 command in place", {
-            existing,
-          });
-        }
-      }
-      // A t3 that is not ours in these folders, even off PATH, means the user has one already. On
-      // Windows the app never writes there, so any t3 there is someone else's.
-      for (const directory of userCandidates(environment.homeDirectory)) {
-        for (const name of windows ? ["t3.cmd", "t3.exe"] : ["t3"]) {
-          const other = path.join(directory, name);
-          const present =
-            (yield* exists(other)) || Option.isSome(yield* fs.readLink(other).pipe(Effect.option));
-          if (present && (windows || !(yield* isOurLink(other)))) {
-            return yield* logInfo("left the t3 command to Settings beside another t3", { other });
-          }
-        }
-      }
-      const installed = yield* install;
-      yield* logInfo("installed the t3 command on first launch", {
-        installedPath: installed.installedPath,
-        onPath: installed.onPath,
-      });
-    },
-  ).pipe(
-    // Our own messages are short and name only paths; anything else is logged as a category.
-    Effect.catch((error) =>
-      logWarning("did not install the t3 command on first launch", {
-        reason: error._tag === "DesktopCliCommandError" ? error.message : "state-write-failed",
-      }),
-    ),
-    Effect.withSpan("desktop.cliCommand.installOnFirstLaunch"),
-  );
+  // YC Desk owns no `t3` command: first launch never installs the original T3 Code CLI.
+  const installOnFirstLaunch: DesktopCliCommand["Service"]["installOnFirstLaunch"] =
+    Effect.void.pipe(Effect.withSpan("desktop.cliCommand.installOnFirstLaunch"));
 
   return DesktopCliCommand.of({ state, install, uninstall, addToPath, installOnFirstLaunch });
 });

@@ -2,12 +2,17 @@ import * as Option from "effect/Option";
 
 export type JoinPath = (first: string, ...segments: string[]) => string;
 
+const ORIGINAL_T3_BASE_NAME = ".t3";
+
+const isOriginalT3BaseDir = (value: string): boolean =>
+  value.split(/[\\/]/).some((segment) => segment === ORIGINAL_T3_BASE_NAME);
+
 function normalizeConfiguredBaseDir(t3Home: Option.Option<string>): Option.Option<string> {
   if (Option.isNone(t3Home)) {
     return Option.none();
   }
   const trimmed = t3Home.value.trim();
-  return trimmed.length > 0 ? Option.some(trimmed) : Option.none();
+  return trimmed.length > 0 && !isOriginalT3BaseDir(trimmed) ? Option.some(trimmed) : Option.none();
 }
 
 export function resolveDesktopBaseDir(input: {
@@ -16,7 +21,7 @@ export function resolveDesktopBaseDir(input: {
   readonly t3Home: Option.Option<string>;
 }): string {
   return Option.getOrElse(normalizeConfiguredBaseDir(input.t3Home), () =>
-    input.joinPath(input.homeDirectory, ".t3"),
+    input.joinPath(input.homeDirectory, ".yc-desk"),
   );
 }
 
