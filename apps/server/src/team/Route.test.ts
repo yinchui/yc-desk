@@ -61,7 +61,6 @@ const invocation = (
   messageId: MESSAGE,
   createdBy: "user",
   creationSource: "web",
-  readOnlyCapable: true,
   timeoutMs: 1000,
   ...overrides,
 });
@@ -86,16 +85,39 @@ const waitResult = (
 type Send = ThreadManagementServiceShape["sendToThread"];
 type Wait = ThreadManagementServiceShape["waitForThread"];
 
-const provideThread = (send: Send, wait: Wait) =>
+type ThreadRecord = {
+  readonly projectId: ProjectId;
+  readonly interactionMode: string;
+  readonly runtimeMode: string;
+};
+type Records = (_threadId: ThreadId) => Effect.Effect<{ readonly thread: ThreadRecord }, string>;
+
+/** A dedicated read-only router thread: plan + approval-required, owned by the project. */
+const verifiedThread = (overrides: Partial<ThreadRecord> = {}): ThreadRecord => ({
+  projectId: PROJECT,
+  interactionMode: "plan",
+  runtimeMode: "approval-required",
+  ...overrides,
+});
+
+const records =
+  (thread: ThreadRecord): Records =>
+  () =>
+    Effect.succeed({ thread });
+
+const provideThread = (send: Send, wait: Wait, rec: Records) =>
   Layer.succeed(ThreadManagementService, {
     sendToThread: send,
     waitForThread: wait,
-  } as ThreadManagementServiceShape);
+    getThreadRecords: rec,
+  } as unknown as ThreadManagementServiceShape);
 
 const provideRouter =
-  (send: Send, wait: Wait) =>
+  (send: Send, wait: Wait, rec: Records) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
-    effect.pipe(Effect.provide(RouterSession.layer.pipe(Layer.provide(provideThread(send, wait)))));
+    effect.pipe(
+      Effect.provide(RouterSession.layer.pipe(Layer.provide(provideThread(send, wait, rec)))),
+    );
 
 it.effect("B5 手动模式未点名不调用模型", () => {
   const send = vi.fn<Send>(() => Effect.succeed(sendResult()));
@@ -103,6 +125,7 @@ it.effect("B5 手动模式未点名不调用模型", () => {
   return provideRouter(
     send,
     wait,
+    records(verifiedThread()),
   )(
     Effect.gen(function* () {
       const router = yield* RouterSession.RouterSession;
@@ -120,6 +143,7 @@ it.effect("B5 负责人优先且不调用模型", () => {
   return provideRouter(
     send,
     wait,
+    records(verifiedThread()),
   )(
     Effect.gen(function* () {
       const router = yield* RouterSession.RouterSession;
@@ -139,6 +163,7 @@ it.effect("B5 @all 展开为当前成员快照并去重", () => {
   return provideRouter(
     send,
     wait,
+    records(verifiedThread()),
   )(
     Effect.gen(function* () {
       const router = yield* RouterSession.RouterSession;
@@ -155,11 +180,66 @@ it.effect("B5 正文 @ 不生成目标且不结构化发送", () => {
   return provideRouter(
     send,
     wait,
+    records(verifiedThread()),
   )(
     Effect.gen(function* () {
       const router = yield* RouterSession.RouterSession;
       const result = yield* router.route(
         request({ auto: false, text: "请 @ghost 复核一下" }),
+        invocation(),
+      );
+      assert.isNull(result);
+      expect(send).not.toHaveBeenCalled();
+    }),
+  );
+});
+
+it.effect("B5 显式非法目标不调用模型", () => {
+  const send = vi.fn<Send>(() => Effect.succeed(sendResult()));
+  const wait = vi.fn<Wait>(() => Effect.succeed(waitResult()));
+  return provideRouter(
+    send,
+    wait,
+    records(verifiedThread()),
+  )(
+    Effect.gen(function* () {
+      const router = yield* RouterSession.RouterSession;
+      const result = yield* router.route(request({ to: ["ghost"] }), invocation());
+      assert.isNull(result);
+      expect(send).not.toHaveBeenCalled();
+    }),
+  );
+});
+
+it.effect("B5 显式有效目标与自动模式直接解析不调用模型", () => {
+  const send = vi.fn<Send>(() => Effect.succeed(sendResult()));
+  const wait = vi.fn<Wait>(() => Effect.succeed(waitResult()));
+  return provideRouter(
+    send,
+    wait,
+    records(verifiedThread()),
+  )(
+    Effect.gen(function* () {
+      const router = yield* RouterSession.RouterSession;
+      const result = yield* router.route(request({ to: ["b"] }), invocation());
+      assert.deepEqual(result, ["b"]);
+      expect(send).not.toHaveBeenCalled();
+    }),
+  );
+});
+
+it.effect("B5 非法负责人不调用模型", () => {
+  const send = vi.fn<Send>(() => Effect.succeed(sendResult()));
+  const wait = vi.fn<Wait>(() => Effect.succeed(waitResult()));
+  return provideRouter(
+    send,
+    wait,
+    records(verifiedThread()),
+  )(
+    Effect.gen(function* () {
+      const router = yield* RouterSession.RouterSession;
+      const result = yield* router.route(
+        request({ roster: { members: ROSTER.members, leader: "ghost" } }),
         invocation(),
       );
       assert.isNull(result);
@@ -178,6 +258,7 @@ it.effect("B5 自动路由校验模型输出并去重", () => {
   return provideRouter(
     send,
     wait,
+    records(verifiedThread()),
   )(
     Effect.gen(function* () {
       const router = yield* RouterSession.RouterSession;
@@ -197,6 +278,7 @@ it.effect("B5 自动路由歧义返回 null", () => {
   return provideRouter(
     send,
     wait,
+    records(verifiedThread()),
   )(
     Effect.gen(function* () {
       const router = yield* RouterSession.RouterSession;
@@ -212,6 +294,7 @@ it.effect("B5 自动路由超时返回 null", () => {
   return provideRouter(
     send,
     wait,
+    records(verifiedThread()),
   )(
     Effect.gen(function* () {
       const router = yield* RouterSession.RouterSession;
@@ -229,6 +312,7 @@ it.effect("B5 自动路由无效输出返回 null", () => {
   return provideRouter(
     send,
     wait,
+    records(verifiedThread()),
   )(
     Effect.gen(function* () {
       const router = yield* RouterSession.RouterSession;
@@ -238,16 +322,70 @@ it.effect("B5 自动路由无效输出返回 null", () => {
   );
 });
 
-it.effect("B5 无只读能力不调用模型返回 null", () => {
+it.effect("B5 非 plan 线程不调用模型返回 null", () => {
   const send = vi.fn<Send>(() => Effect.succeed(sendResult()));
   const wait = vi.fn<Wait>(() => Effect.succeed(waitResult()));
   return provideRouter(
     send,
     wait,
+    records(verifiedThread({ interactionMode: "default" })),
   )(
     Effect.gen(function* () {
       const router = yield* RouterSession.RouterSession;
-      const result = yield* router.route(request(), invocation({ readOnlyCapable: false }));
+      const result = yield* router.route(request(), invocation());
+      assert.isNull(result);
+      expect(send).not.toHaveBeenCalled();
+    }),
+  );
+});
+
+it.effect("B5 全权线程不调用模型返回 null", () => {
+  const send = vi.fn<Send>(() => Effect.succeed(sendResult()));
+  const wait = vi.fn<Wait>(() => Effect.succeed(waitResult()));
+  return provideRouter(
+    send,
+    wait,
+    records(verifiedThread({ runtimeMode: "full-access" })),
+  )(
+    Effect.gen(function* () {
+      const router = yield* RouterSession.RouterSession;
+      const result = yield* router.route(request(), invocation());
+      assert.isNull(result);
+      expect(send).not.toHaveBeenCalled();
+    }),
+  );
+});
+
+it.effect("B5 项目不匹配线程不调用模型返回 null", () => {
+  const send = vi.fn<Send>(() => Effect.succeed(sendResult()));
+  const wait = vi.fn<Wait>(() => Effect.succeed(waitResult()));
+  const other = records(verifiedThread({ projectId: ProjectId.make("project:elsewhere") }));
+  return provideRouter(
+    send,
+    wait,
+    other,
+  )(
+    Effect.gen(function* () {
+      const router = yield* RouterSession.RouterSession;
+      const result = yield* router.route(request(), invocation());
+      assert.isNull(result);
+      expect(send).not.toHaveBeenCalled();
+    }),
+  );
+});
+
+it.effect("B5 线程记录不可读不调用模型返回 null", () => {
+  const send = vi.fn<Send>(() => Effect.succeed(sendResult()));
+  const wait = vi.fn<Wait>(() => Effect.succeed(waitResult()));
+  const unreadable: Records = () => Effect.fail("unreadable");
+  return provideRouter(
+    send,
+    wait,
+    unreadable,
+  )(
+    Effect.gen(function* () {
+      const router = yield* RouterSession.RouterSession;
+      const result = yield* router.route(request(), invocation());
       assert.isNull(result);
       expect(send).not.toHaveBeenCalled();
     }),
@@ -271,7 +409,7 @@ it.effect("B5 改派作废旧路由结果", () =>
       );
       return yield* Fiber.join(running);
     });
-    const result = yield* provideRouter(send, wait)(program);
+    const result = yield* provideRouter(send, wait, records(verifiedThread()))(program);
     assert.isNull(result);
   }),
 );

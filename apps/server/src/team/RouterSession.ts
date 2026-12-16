@@ -48,14 +48,13 @@ export type RoutingRequest = {
 
 export type RouterInvocation = {
   readonly projectId: ProjectId;
+  /** The dedicated read-only router thread (plan + approval-required); B8 owns creating it. */
   readonly threadId: ThreadId;
   readonly commandId: CommandId;
   readonly messageId: MessageId;
   readonly modelSelection?: ModelSelection;
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
-  /** False when the router instance has no safe read-only (no-tools) runtime: skip the model. */
-  readonly readOnlyCapable: boolean;
   readonly timeoutMs: number;
 };
 
@@ -107,11 +106,28 @@ const make = Effect.gen(function* () {
       picks: [],
     });
     if (resolved !== null) return resolved;
-    // Manual mode with no named target never calls a model.
-    if (!request.auto) return null;
+    // The model is only a fallback for auto mode with no structured target and no leader.
+    // An explicit `to` (even invalid, or "@all" that expanded empty) or a leader that did
+    // not resolve never reaches the model: wait for the user instead.
+    if (!request.auto || request.to.length > 0 || request.roster.leader !== null) return null;
 
-    // Auto mode with no explicit target and no leader: ask the router instance.
-    if (!invocation.readOnlyCapable) return null;
+    // Fail closed: verify the router thread is a dedicated read-only routing thread before
+    // dispatching. T3 has no per-send no-tools switch, so plan + approval-required is the
+    // enforced read-only contract here; B8 owns creating that thread. `toolOverrides` is not
+    // part of the check: a plan-mode thread with approval-required already blocks writes.
+    const records = yield* threadManagement
+      .getThreadRecords(invocation.threadId, [])
+      .pipe(Effect.orElseSucceed(() => null));
+    if (records === null) return null;
+    const routerThread = records.thread;
+    if (
+      routerThread.projectId !== invocation.projectId ||
+      routerThread.interactionMode !== "plan" ||
+      routerThread.runtimeMode !== "approval-required"
+    ) {
+      return null;
+    }
+
     const started = yield* Ref.get(version);
 
     const sent = yield* Effect.gen(function* () {
