@@ -24,6 +24,7 @@ export type PolicyState = {
   readonly level: number;
   readonly restrictions: Restrictions;
   readonly deadline: number | null;
+  readonly completionCondition: string | null;
 };
 
 export type SetPolicyInput = {
@@ -33,6 +34,7 @@ export type SetPolicyInput = {
   readonly level?: number;
   readonly restrictions?: Restrictions;
   readonly deadline?: number | null;
+  readonly completionCondition?: string | null;
 };
 
 export type ApprovalInput = {
@@ -65,6 +67,8 @@ export type EvaluationInput = {
   readonly planVersion: number | null;
   readonly provider: ProviderCapability;
   readonly now: number;
+  /** Set when the L4 observable completion condition has been reached. */
+  readonly completionSatisfied?: boolean;
   /** Set when the action is already running and only a stop request remains. */
   readonly executing?: boolean;
 };
@@ -98,7 +102,7 @@ export class PolicyStoreMissingDeadlineError extends Schema.TaggedError<PolicySt
   { workspace: Schema.String },
 ) {
   override get message(): string {
-    return `Level 4 policy for workspace ${this.workspace} requires a deadline.`;
+    return `Level 4 policy for workspace ${this.workspace} requires a deadline or observable completion condition.`;
   }
 }
 
@@ -133,6 +137,7 @@ const DEFAULT_STATE: PolicyState = {
   level: 1,
   restrictions: { runtimeMode: null, tools: [], resourceBounds: null },
   deadline: null,
+  completionCondition: null,
 };
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -157,7 +162,7 @@ const parseState = (raw: string): PolicyState | null => {
   }
   if (isRecord(value) && Object.keys(value).length === 0) return DEFAULT_STATE;
   if (!isRecord(value)) return null;
-  const { version, mode, level, restrictions, deadline } = value;
+  const { version, mode, level, restrictions, deadline, completionCondition } = value;
   if (!isInt(version) || version <= 0 || !isMode(mode) || !isLevel(level)) return null;
   if (!isRecord(restrictions)) return null;
   const { runtimeMode, tools, resourceBounds } = restrictions;
@@ -165,12 +170,20 @@ const parseState = (raw: string): PolicyState | null => {
     return null;
   }
   if (deadline !== null && !isFiniteNumber(deadline)) return null;
+  if (
+    completionCondition !== undefined &&
+    completionCondition !== null &&
+    typeof completionCondition !== "string"
+  ) {
+    return null;
+  }
   return {
     version,
     mode,
     level,
     restrictions: { runtimeMode, tools, resourceBounds },
     deadline,
+    completionCondition: completionCondition ?? null,
   };
 };
 
@@ -248,10 +261,18 @@ const make = Effect.gen(function* () {
         const restrictions =
           input.restrictions !== undefined ? input.restrictions : current.restrictions;
         const deadline = input.deadline !== undefined ? input.deadline : current.deadline;
+        const completionCondition =
+          input.completionCondition !== undefined
+            ? input.completionCondition
+            : current.completionCondition;
+        const normalizedCondition =
+          typeof completionCondition === "string" && completionCondition.trim().length > 0
+            ? completionCondition.trim()
+            : null;
         if (!isLevel(level)) {
           return yield* new PolicyStoreInvalidLevelError({ workspace: input.workspace, level });
         }
-        if (level === 4 && deadline === null) {
+        if (level === 4 && deadline === null && normalizedCondition === null) {
           return yield* new PolicyStoreMissingDeadlineError({ workspace: input.workspace });
         }
         const next: PolicyState = {
@@ -260,6 +281,7 @@ const make = Effect.gen(function* () {
           level,
           restrictions,
           deadline,
+          completionCondition: normalizedCondition,
         };
         yield* sql`
           INSERT INTO yc_workspace (workspace, revision, mode, policy)
@@ -318,7 +340,12 @@ const make = Effect.gen(function* () {
         record.expiresAt > input.now;
     }
     const allowed = canEnforce(input.provider, current.restrictions, input.write);
-    const inWindow = current.deadline === null || input.now <= current.deadline;
+    const completionReached =
+      current.level === 4 &&
+      current.completionCondition !== null &&
+      input.completionSatisfied === true;
+    const inWindow =
+      !completionReached && (current.deadline === null || input.now <= current.deadline);
     const verdict = authorize({
       mode: current.mode,
       level: input.level,

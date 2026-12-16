@@ -28,6 +28,7 @@ test("B6 分级授权与模式切换", () => {
 
 test("B6 L0 写入被拒且敏感操作始终需审批", () => {
   expect(authorize(defaultPolicy({ level: 0, write: true }))).toBe("deny");
+  expect(authorize(defaultPolicy({ mode: "B", level: 0, write: true }))).toBe("deny");
   expect(authorize(defaultPolicy({ mode: "B", sensitive: true, write: true }))).toBe("ask");
   expect(
     authorize(defaultPolicy({ mode: "B", sensitive: true, write: true, approved: true })),
@@ -296,6 +297,27 @@ it.effect("B6 L4 到期停止新动作且缺截止时间被拒", () =>
       const recover = yield* store.evaluate({ ...base, now: 2500, executing: true });
       assert.equal(recover.verdict, "deny");
       assert.isTrue(recover.stopRequested);
+
+      yield* store.setPolicy({
+        actor: USER,
+        workspace: "ws3",
+        mode: "C",
+        level: 4,
+        completionCondition: "tests green",
+      });
+      assert.equal(
+        (yield* store.evaluate({ ...base, workspace: "ws3", now: 1500 })).verdict,
+        "run",
+      );
+      const completed = yield* store.evaluate({
+        ...base,
+        workspace: "ws3",
+        now: 1500,
+        completionSatisfied: true,
+        executing: true,
+      });
+      assert.equal(completed.verdict, "deny");
+      assert.isTrue(completed.stopRequested);
     }),
   ),
 );
