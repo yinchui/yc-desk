@@ -103,6 +103,16 @@ export class TeamStore extends Context.Service<
     readonly pendingRequest: (
       workspace: string,
     ) => Effect.Effect<readonly RequestRecord[], SqlError.SqlError>;
+    /** Claims one delivery attempt once; implemented by the delivery task (B8). */
+    readonly claim: (key: Attempt) => Effect.Effect<Ticket | null, TeamStoreError>;
+    /** Records the run id and state for a claimed attempt; implemented by the delivery task (B8). */
+    readonly record: (
+      key: Attempt,
+      runId: string,
+      state: string,
+    ) => Effect.Effect<void, TeamStoreError>;
+    /** Replays unacknowledged attempts after a restart; implemented by the recovery task (B11). */
+    readonly recover: (scope: TeamScope) => Effect.Effect<readonly Ticket[], TeamStoreError>;
   }
 >()("t3/team/TeamStore") {}
 
@@ -234,7 +244,35 @@ const make = Effect.gen(function* () {
       WHERE workspace = ${workspace} AND state = 'pending' ORDER BY id`;
   });
 
-  return TeamStore.of({ decide, post, saveDraft, saveRoster, setup, pendingRequest });
+  const claim = Effect.fn("TeamStore.claim")(function* (_key: Attempt) {
+    return yield* Effect.die(new Error("TeamStore.claim is implemented by the delivery task (B8)"));
+  });
+  const record = Effect.fn("TeamStore.record")(function* (
+    _key: Attempt,
+    _runId: string,
+    _state: string,
+  ) {
+    return yield* Effect.die(
+      new Error("TeamStore.record is implemented by the delivery task (B8)"),
+    );
+  });
+  const recover = Effect.fn("TeamStore.recover")(function* (_scope: TeamScope) {
+    return yield* Effect.die(
+      new Error("TeamStore.recover is implemented by the recovery task (B11)"),
+    );
+  });
+
+  return TeamStore.of({
+    decide,
+    post,
+    saveDraft,
+    saveRoster,
+    setup,
+    pendingRequest,
+    claim,
+    record,
+    recover,
+  });
 });
 
 export const layer = Layer.effect(TeamStore, make);
