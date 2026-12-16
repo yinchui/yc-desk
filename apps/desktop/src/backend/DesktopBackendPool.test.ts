@@ -147,14 +147,7 @@ function layerPool(
           runningUnderArm64Translation: false,
         }).pipe(
           Layer.provide(
-            Layer.mergeAll(
-              Path.layer,
-              DesktopConfig.layerTest({ YC_DESK_HOME: "/test-home" }),
-              FileSystem.layerNoop({
-                exists: () => Effect.succeed(true),
-                realPath: (p) => Effect.succeed(p),
-              }),
-            ),
+            Layer.mergeAll(Path.layer, DesktopConfig.layerTest({ YC_DESK_HOME: "/test-home" })),
           ),
           Layer.orDie,
         ),

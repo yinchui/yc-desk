@@ -1,12 +1,16 @@
-import * as NodePath from "@effect/platform-node/NodePath";
+// oxlint-disable effecttsgo/node-builtin-import -- Regression coverage creates a real junction on disk to verify pre-ready base-dir resolution.
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as PlatformNodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopConfig from "./DesktopConfig.ts";
+import { resolveDesktopBaseDirSafely } from "./DesktopStatePaths.ts";
 
 const defaultInput = {
   dirname: "/repo/apps/desktop/dist-electron",
@@ -29,7 +33,7 @@ const layerEnvironment = (
     ...overrides,
   }).pipe(
     Layer.provide(
-      Layer.mergeAll(NodeServices.layer, NodePath.layerPosix, DesktopConfig.layerTest(env)),
+      Layer.mergeAll(NodeServices.layer, PlatformNodePath.layerPosix, DesktopConfig.layerTest(env)),
     ),
   );
 
@@ -75,65 +79,88 @@ describe("DesktopEnvironment", () => {
   );
 
   it.effect("rejects a base directory junction that resolves into the original .t3 home", () =>
-    Effect.gen(function* () {
-      const result = yield* DesktopEnvironment.resolveDesktopBaseDirSafely({
+    Effect.sync(() => {
+      const result = resolveDesktopBaseDirSafely({
         candidate: "/Users/alice/yc-desk-link",
         fallback: "/Users/alice/.yc-desk",
-      }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            NodePath.layerPosix,
-            FileSystem.layerNoop({
-              exists: (p) => Effect.succeed(p === "/Users/alice/yc-desk-link"),
-              realPath: () => Effect.succeed("/Users/alice/.t3"),
-            }),
-          ),
-        ),
-      );
+        joinPath: NodePath.posix.join,
+        exists: (p) => p === "/Users/alice/yc-desk-link",
+        realPath: () => "/Users/alice/.t3",
+        dirname: NodePath.posix.dirname,
+        basename: NodePath.posix.basename,
+      });
 
       assert.equal(result, "/Users/alice/.yc-desk");
     }),
   );
 
   it.effect("keeps a base directory that resolves outside the original .t3 home", () =>
-    Effect.gen(function* () {
-      const result = yield* DesktopEnvironment.resolveDesktopBaseDirSafely({
+    Effect.sync(() => {
+      const result = resolveDesktopBaseDirSafely({
         candidate: "/Users/alice/yc-desk-link",
         fallback: "/Users/alice/.yc-desk",
-      }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            NodePath.layerPosix,
-            FileSystem.layerNoop({
-              exists: (p) => Effect.succeed(p === "/Users/alice/yc-desk-link"),
-              realPath: () => Effect.succeed("/Users/alice/yc-desk-real"),
-            }),
-          ),
-        ),
-      );
+        joinPath: NodePath.posix.join,
+        exists: (p) => p === "/Users/alice/yc-desk-link",
+        realPath: () => "/Users/alice/yc-desk-real",
+        dirname: NodePath.posix.dirname,
+        basename: NodePath.posix.basename,
+      });
 
       assert.equal(result, "/Users/alice/yc-desk-link");
     }),
   );
 
   it.effect("resolves a not-yet-created base dir through its nearest existing ancestor", () =>
-    Effect.gen(function* () {
-      const result = yield* DesktopEnvironment.resolveDesktopBaseDirSafely({
+    Effect.sync(() => {
+      const result = resolveDesktopBaseDirSafely({
         candidate: "/Users/alice/.yc-desk",
         fallback: "/Users/alice/.yc-desk",
-      }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            NodePath.layerPosix,
-            FileSystem.layerNoop({
-              exists: (p) => Effect.succeed(p === "/Users/alice"),
-              realPath: () => Effect.succeed("/real/alice"),
-            }),
-          ),
-        ),
-      );
+        joinPath: NodePath.posix.join,
+        exists: (p) => p === "/Users/alice",
+        realPath: () => "/real/alice",
+        dirname: NodePath.posix.dirname,
+        basename: NodePath.posix.basename,
+      });
 
       assert.equal(result, "/Users/alice/.yc-desk");
+    }),
+  );
+
+  it.effect("rejects a real filesystem junction that resolves into the original .t3 home", () =>
+    Effect.sync(() => {
+      const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "yc-desk-junction-"));
+      try {
+        const original = NodePath.join(root, ".t3");
+        const link = NodePath.join(root, "custom-home");
+        NodeFS.mkdirSync(original, { recursive: true });
+        NodeFS.symlinkSync(original, link, "junction");
+
+        const result = resolveDesktopBaseDirSafely({
+          candidate: link,
+          fallback: NodePath.join(root, ".yc-desk"),
+          joinPath: NodePath.join,
+        });
+
+        assert.equal(result, NodePath.join(root, ".yc-desk"));
+      } finally {
+        NodeFS.rmSync(root, { recursive: true, force: true });
+      }
+    }),
+  );
+
+  it.effect("rejects when the fallback directory also resolves into the original .t3 home", () =>
+    Effect.sync(() => {
+      assert.throws(() =>
+        resolveDesktopBaseDirSafely({
+          candidate: "/Users/alice/yc-desk-link",
+          fallback: "/Users/alice/.yc-desk",
+          joinPath: NodePath.posix.join,
+          exists: (p) => p === "/Users/alice/yc-desk-link" || p === "/Users/alice/.yc-desk",
+          realPath: () => "/Users/alice/.t3",
+          dirname: NodePath.posix.dirname,
+          basename: NodePath.posix.basename,
+        }),
+      );
     }),
   );
 });
