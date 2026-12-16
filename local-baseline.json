@@ -1,0 +1,13 @@
+{
+  "version": "0.1.16",
+  "target": "apps/server/dist/runtimeLayer-BeCQm5lQ.mjs",
+  "before": "1d503f9e3a5b74035f22af9685d52180981fe222bb69c38b25f9e855771c24d1",
+  "after": "79f987eddcb090f5c49725f31e551ce685db0b36976e46cacf6a32de193676b1",
+  "find": "m.failure._tag===`ProviderAdapterThreadInUseError`||outcomeUnknown(m.failure)",
+  "replace": "m.failure._tag===`ProviderAdapterThreadInUseError`||m.failure._tag===`AcpRequestError`||m.failure._tag===`ProviderAdapterResumeThreadError`||outcomeUnknown(m.failure)",
+  "archives": {
+    "app.asar": "92efa20f8d37ac441eecdcbbcaa97ffa81c406580ce96cc181c8471d09b0b939",
+    "server.asar": "23bfa58275d6878da774f1c1a03e129c96b4411765eb8a0a971ea75deb788085",
+    "server.asar.orig-20261217": "061ad6b147332a20af923c9a2a8f7ec97868912e6eba9c861cf58819fd82af07"
+  }
+}
