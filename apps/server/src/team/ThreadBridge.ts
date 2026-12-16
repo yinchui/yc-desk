@@ -1,6 +1,8 @@
 import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
+  EnvironmentId,
+  type MessageId,
   type ModelSelection,
   type OrchestrationV2Actor,
   type OrchestrationV2CreationSource,
@@ -12,8 +14,11 @@ import {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import type { OrchestratorV2Error } from "../orchestration-v2/Orchestrator.ts";
+import { ProjectStoreV2, ProjectStoreV2Error } from "../orchestration-v2/ProjectStore.ts";
 import {
   ThreadManagementError,
   ThreadManagementService,
@@ -25,6 +30,8 @@ import {
   routerCreateCommandId,
   routerThreadId,
   sendCommandId,
+  sendMessageId,
+  workspaceKey,
 } from "./Delivery.ts";
 import * as TeamStore from "./TeamStore.ts";
 
@@ -42,6 +49,7 @@ const memberThreadTitle = (member: string): string => `YC Desk ${member}`;
 const routerThreadTitle = (room: string): string => `YC Desk router ${room}`;
 
 export type DeliverRequest = {
+  readonly environmentId: EnvironmentId;
   readonly workspace: string;
   readonly room: string;
   /** The posted message id; every recipient gets its own per-recipient message id. */
@@ -71,6 +79,7 @@ export type DeliverResult = {
 };
 
 export type RouterThreadInput = {
+  readonly environmentId: EnvironmentId;
   readonly workspace: string;
   readonly room: string;
   readonly projectId: ProjectId;
@@ -89,16 +98,31 @@ export type RouterThreadResult = {
 
 export class ThreadBridgeOwnershipError extends Schema.TaggedError<ThreadBridgeOwnershipError>()(
   "ThreadBridgeOwnershipError",
-  { threadId: ThreadId, projectId: ProjectId },
+  {
+    projectId: ProjectId,
+    reason: Schema.Literals([
+      "workspace-mismatch",
+      "environment-mismatch",
+      "project-missing",
+      "thread-missing",
+      "thread-project-mismatch",
+      "thread-deleted",
+      "thread-binding-mismatch",
+      "router-mode-mismatch",
+    ]),
+    environmentId: Schema.optional(EnvironmentId),
+    threadId: Schema.optional(ThreadId),
+  },
 ) {
   override get message(): string {
-    return `Thread ${this.threadId} does not belong to project ${this.projectId}; delivery refused.`;
+    return `Delivery ownership check failed for project ${this.projectId}: ${this.reason}.`;
   }
 }
 
 export type ThreadBridgeError =
   | TeamStore.TeamStoreError
   | ThreadBridgeOwnershipError
+  | ProjectStoreV2Error
   | ThreadManagementError
   | OrchestratorV2Error;
 
@@ -115,6 +139,94 @@ export class ThreadBridge extends Context.Service<
 const make = Effect.gen(function* () {
   const store = yield* TeamStore.TeamStore;
   const tm = yield* ThreadManagementService;
+  const identity = yield* ServerEnvironmentIdentity;
+  const projects = yield* ProjectStoreV2;
+
+  /** Environment/project/workspace ownership, checked before any reservation or I/O. */
+  const verifyScope = Effect.fnUntraced(function* (input: {
+    readonly workspace: string;
+    readonly environmentId: EnvironmentId;
+    readonly projectId: ProjectId;
+  }) {
+    if (input.workspace !== workspaceKey(input.environmentId, input.projectId)) {
+      return yield* new ThreadBridgeOwnershipError({
+        projectId: input.projectId,
+        environmentId: input.environmentId,
+        reason: "workspace-mismatch",
+      });
+    }
+    if ((yield* identity.getEnvironmentId) !== input.environmentId) {
+      return yield* new ThreadBridgeOwnershipError({
+        projectId: input.projectId,
+        environmentId: input.environmentId,
+        reason: "environment-mismatch",
+      });
+    }
+    const project = yield* projects.get(input.projectId);
+    if (Option.isNone(project) || project.value.deletedAt !== null) {
+      return yield* new ThreadBridgeOwnershipError({
+        projectId: input.projectId,
+        environmentId: input.environmentId,
+        reason: "project-missing",
+      });
+    }
+  });
+
+  /** Thread ownership for a member delivery: project, deletedAt and deterministic member thread. */
+  const verifyMemberThread = Effect.fnUntraced(function* (input: {
+    readonly workspace: string;
+    readonly room: string;
+    readonly member: string;
+    readonly environmentId: EnvironmentId;
+    readonly projectId: ProjectId;
+    readonly threadId: ThreadId;
+  }) {
+    const records = yield* tm
+      .getThreadRecords(input.threadId, [])
+      .pipe(Effect.orElseSucceed(() => null));
+    if (records === null) {
+      return yield* new ThreadBridgeOwnershipError({
+        projectId: input.projectId,
+        environmentId: input.environmentId,
+        threadId: input.threadId,
+        reason: "thread-missing",
+      });
+    }
+    const thread = records.thread;
+    if (thread.projectId !== input.projectId) {
+      return yield* new ThreadBridgeOwnershipError({
+        projectId: input.projectId,
+        environmentId: input.environmentId,
+        threadId: input.threadId,
+        reason: "thread-project-mismatch",
+      });
+    }
+    if (thread.deletedAt !== null) {
+      return yield* new ThreadBridgeOwnershipError({
+        projectId: input.projectId,
+        environmentId: input.environmentId,
+        threadId: input.threadId,
+        reason: "thread-deleted",
+      });
+    }
+    if (input.threadId !== memberThreadId(input.workspace, input.room, input.member)) {
+      return yield* new ThreadBridgeOwnershipError({
+        projectId: input.projectId,
+        environmentId: input.environmentId,
+        threadId: input.threadId,
+        reason: "thread-binding-mismatch",
+      });
+    }
+  });
+
+  /** Finds the run the thread records hold for this message, or undefined when not one unique run. */
+  const findSentRun = Effect.fnUntraced(function* (threadId: ThreadId, messageId: MessageId) {
+    const records = yield* tm
+      .getThreadRecords(threadId, ["runs"], { runForMessageId: messageId })
+      .pipe(Effect.orElseSucceed(() => null));
+    if (records === null || records.runs.length !== 1) return undefined;
+    return records.runs[0];
+  });
 
   const createMemberThread = Effect.fnUntraced(function* (
     request: DeliverRequest,
@@ -138,36 +250,14 @@ const make = Effect.gen(function* () {
     });
   });
 
-  /** Four-way ownership (environment/project/member/thread) before any send. */
-  const verifyOwnership = Effect.fnUntraced(function* (
-    request: DeliverRequest,
-    threadId: ThreadId,
-  ) {
-    const records = yield* tm.getThreadRecords(threadId, []).pipe(Effect.orElseSucceed(() => null));
-    if (records === null) {
-      return yield* new ThreadBridgeOwnershipError({
-        threadId,
-        projectId: request.projectId,
-      });
-    }
-    const thread = records.thread;
-    if (thread.projectId !== request.projectId || thread.deletedAt !== null) {
-      return yield* new ThreadBridgeOwnershipError({
-        threadId,
-        projectId: request.projectId,
-      });
-    }
-    // The member's thread is derived from the member, and the binding was written server-side;
-    // a divergence here means a replay raced a replacement, so fail closed.
-    if (threadId !== memberThreadId(request.workspace, request.room, request.member)) {
-      return yield* new ThreadBridgeOwnershipError({
-        threadId,
-        projectId: request.projectId,
-      });
-    }
-  });
-
   const deliver = Effect.fn("ThreadBridge.deliver")(function* (request: DeliverRequest) {
+    // 0. Environment/project/workspace ownership, before reserving or any I/O.
+    yield* verifyScope({
+      workspace: request.workspace,
+      environmentId: request.environmentId,
+      projectId: request.projectId,
+    });
+
     const scope: TeamStore.TeamScope = { workspace: request.workspace, room: request.room };
     const key: TeamStore.Attempt = {
       workspace: request.workspace,
@@ -180,6 +270,13 @@ const make = Effect.gen(function* () {
     const threadId = memberThreadId(request.workspace, request.room, request.member);
     const createCmd = createThreadCommandId(request.workspace, request.room, request.member);
     const sendCmd = sendCommandId(
+      request.workspace,
+      request.room,
+      request.message,
+      request.member,
+      request.attempt,
+    );
+    const messageId = sendMessageId(
       request.workspace,
       request.room,
       request.message,
@@ -213,7 +310,18 @@ const make = Effect.gen(function* () {
           runId: RunId.make(delivery.run),
         } satisfies DeliverResult;
       }
-      // The send dispatched but its run id was lost: blocked, no blind retry.
+      // The recorded run id was lost: recover it from the thread records when unambiguous.
+      const run = yield* findSentRun(threadId, messageId);
+      if (run !== undefined) {
+        yield* store.record(key, run.id, "sent");
+        return {
+          status: "replayed",
+          threadId,
+          commandId: sendCmd,
+          runId: run.id,
+        } satisfies DeliverResult;
+      }
+      // No unique run on the thread: blocked, never retried blindly.
       yield* store.record(key, null, "uncertain");
       return {
         status: "uncertain",
@@ -243,7 +351,14 @@ const make = Effect.gen(function* () {
         yield* createMemberThread(request, threadId, createCmd);
       }
     }
-    yield* verifyOwnership(request, threadId);
+    yield* verifyMemberThread({
+      workspace: request.workspace,
+      room: request.room,
+      member: request.member,
+      environmentId: request.environmentId,
+      projectId: request.projectId,
+      threadId,
+    });
 
     // 5. Send only after the durable reservation and ownership checks committed.
     const sent = yield* sendQueued(tm, ticket.input);
@@ -262,6 +377,12 @@ const make = Effect.gen(function* () {
   const ensureRouterThread = Effect.fn("ThreadBridge.ensureRouterThread")(function* (
     input: RouterThreadInput,
   ) {
+    yield* verifyScope({
+      workspace: input.workspace,
+      environmentId: input.environmentId,
+      projectId: input.projectId,
+    });
+
     const threadId = routerThreadId(input.workspace, input.room);
     const commandId = routerCreateCommandId(input.workspace, input.room);
     if (!(yield* tm.hasReceipt(commandId))) {
@@ -294,12 +415,15 @@ const make = Effect.gen(function* () {
     if (
       records === null ||
       records.thread.projectId !== input.projectId ||
+      records.thread.deletedAt !== null ||
       records.thread.interactionMode !== "plan" ||
       records.thread.runtimeMode !== "approval-required"
     ) {
       return yield* new ThreadBridgeOwnershipError({
-        threadId,
         projectId: input.projectId,
+        environmentId: input.environmentId,
+        threadId,
+        reason: "router-mode-mismatch",
       });
     }
     return { threadId, commandId } satisfies RouterThreadResult;

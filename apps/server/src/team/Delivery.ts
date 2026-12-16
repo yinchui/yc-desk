@@ -1,5 +1,6 @@
 import {
   CommandId,
+  EnvironmentId,
   MessageId,
   ModelSelection,
   OrchestrationV2Actor,
@@ -17,6 +18,14 @@ export const deliveryKey = (room: string, message: string, member: string, attem
 
 /** Lifecycle of one reserved delivery row in `yc_delivery.state`. */
 export type DeliveryState = "pending" | "claimed" | "sent" | "uncertain";
+
+/**
+ * The workspace key is the local environment id combined with the project id (plan-shared
+ * contract). C12 must pass the authenticated environment/project and derive the workspace from
+ * this, never from a client-supplied shadow value.
+ */
+export const workspaceKey = (environmentId: EnvironmentId, projectId: ProjectId): string =>
+  `${environmentId}:${projectId}`;
 
 /** A server-generated identifier lives in its own namespace so replays read identical values. */
 const stablePart = (value: string): string => encodeURIComponent(value);

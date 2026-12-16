@@ -13,7 +13,12 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import type { ThreadManagementSendInput } from "../orchestration-v2/ThreadManagementService.ts";
-import { buildSendInput, decodeDeliveryEvent, encodeDeliveryEvent } from "./Delivery.ts";
+import {
+  buildSendInput,
+  decodeDeliveryEvent,
+  encodeDeliveryEvent,
+  type DeliveryState,
+} from "./Delivery.ts";
 import { gate, type Choice, type Setup } from "./SetupGate.ts";
 
 // Shared port types, consumed by the delivery/execution/recovery tasks (B8/B9/B11).
@@ -190,16 +195,20 @@ export class TeamStore extends Context.Service<
     readonly deliveryState: (
       key: Attempt,
     ) => Effect.Effect<
-      { readonly state: string; readonly run: string | null } | undefined,
+      { readonly state: DeliveryState; readonly run: string | null } | undefined,
       TeamStoreError
     >;
     /** Claims one delivery attempt once; returns null when already claimed, sent, or blocked. */
     readonly claim: (key: Attempt) => Effect.Effect<Ticket | null, TeamStoreError>;
-    /** Records the run id and state for a claimed attempt. */
+    /**
+     * Records the run id and state for a claimed attempt. Transitions are monotonic: `sent` is
+     * terminal (never downgraded to `uncertain` or overwritten with a different run); `uncertain`
+     * upgrades to `sent` when the run is confirmed; the same `sent` + run is idempotent.
+     */
     readonly record: (
       key: Attempt,
       runId: string | null,
-      state: string,
+      state: DeliveryState,
     ) => Effect.Effect<void, TeamStoreError>;
     /** Replays unacknowledged attempts (pending/claimed) after a restart. */
     readonly recover: (scope: TeamScope) => Effect.Effect<readonly Ticket[], TeamStoreError>;
@@ -472,7 +481,9 @@ const make = Effect.gen(function* () {
       SELECT state, run FROM yc_delivery
       WHERE workspace = ${key.workspace} AND room = ${key.room} AND msg = ${key.message}
         AND member = ${key.member} AND attempt = ${key.attempt}`;
-    return rows[0];
+    const row = rows[0];
+    if (row === undefined) return undefined;
+    return { state: row.state as DeliveryState, run: row.run };
   });
 
   const claim = Effect.fn("TeamStore.claim")(function* (key: Attempt) {
@@ -502,12 +513,28 @@ const make = Effect.gen(function* () {
   const record = Effect.fn("TeamStore.record")(function* (
     key: Attempt,
     runId: string | null,
-    state: string,
+    state: DeliveryState,
   ) {
-    yield* sql`
-      UPDATE yc_delivery SET state = ${state}, run = ${runId}
-      WHERE workspace = ${key.workspace} AND room = ${key.room} AND msg = ${key.message}
-        AND member = ${key.member} AND attempt = ${key.attempt}`;
+    yield* sql.withTransaction(
+      Effect.gen(function* () {
+        if (state === "sent") {
+          // `sent` is terminal: upgrade only when not already sent, or when the same run is
+          // replayed. A conflicting different run keeps the original (documented choice).
+          yield* sql`
+            UPDATE yc_delivery SET state = 'sent', run = ${runId}
+            WHERE workspace = ${key.workspace} AND room = ${key.room} AND msg = ${key.message}
+              AND member = ${key.member} AND attempt = ${key.attempt}
+              AND (state != 'sent' OR run = ${runId} OR run IS NULL)`;
+          return;
+        }
+        // A non-sent transition never downgrades a recorded `sent`.
+        yield* sql`
+          UPDATE yc_delivery SET state = ${state}, run = ${runId}
+          WHERE workspace = ${key.workspace} AND room = ${key.room} AND msg = ${key.message}
+            AND member = ${key.member} AND attempt = ${key.attempt}
+            AND state != 'sent'`;
+      }),
+    );
   });
 
   const recover = Effect.fn("TeamStore.recover")(function* (scope: TeamScope) {
