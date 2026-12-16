@@ -4,7 +4,7 @@ export type JoinPath = (first: string, ...segments: string[]) => string;
 
 const ORIGINAL_T3_BASE_NAME = ".t3";
 
-const isOriginalT3BaseDir = (value: string): boolean =>
+export const isOriginalT3BaseDir = (value: string): boolean =>
   value.split(/[\\/]/).some((segment) => segment === ORIGINAL_T3_BASE_NAME);
 
 function normalizeConfiguredBaseDir(t3Home: Option.Option<string>): Option.Option<string> {

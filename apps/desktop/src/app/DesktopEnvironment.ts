@@ -7,6 +7,7 @@ import type {
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -15,7 +16,11 @@ import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopConfig from "./DesktopConfig.ts";
 import { deskIdentity } from "./DeskIdentity.ts";
 import { resolveLinuxDesktopEntryName } from "./DesktopEarlyElectronStartup.ts";
-import { resolveDesktopBaseDir, resolveDesktopStateDir } from "./DesktopStatePaths.ts";
+import {
+  isOriginalT3BaseDir,
+  resolveDesktopBaseDir,
+  resolveDesktopStateDir,
+} from "./DesktopStatePaths.ts";
 import { isNightlyDesktopVersion } from "../updates/updateChannels.ts";
 import type { OtlpProtocol } from "@t3tools/shared/observability";
 
@@ -142,9 +147,38 @@ function resolveDesktopRuntimeInfo(input: {
   };
 }
 
+// Rejects a configured base dir that is (or resolves through a junction/symlink to) the original .t3 home.
+export const resolveDesktopBaseDirSafely = Effect.fn(
+  "desktop.environment.resolveDesktopBaseDirSafely",
+)(function* (input: { readonly candidate: string; readonly fallback: string }) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  let current = input.candidate;
+  const tail: string[] = [];
+  while (true) {
+    if (yield* fileSystem.exists(current).pipe(Effect.orElseSucceed(() => false))) {
+      const resolved = yield* fileSystem
+        .realPath(current)
+        .pipe(Effect.orElseSucceed(() => current));
+      const resolvedBase = tail.length === 0 ? resolved : path.join(resolved, ...tail);
+      return isOriginalT3BaseDir(resolvedBase) ? input.fallback : input.candidate;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return isOriginalT3BaseDir(path.resolve(input.candidate)) ? input.fallback : input.candidate;
+    }
+    tail.unshift(path.basename(current));
+    current = parent;
+  }
+});
+
 const make = Effect.fn("desktop.environment.make")(function* (
   input: MakeDesktopEnvironmentInput,
-): Effect.fn.Return<DesktopEnvironment["Service"], Config.ConfigError, Path.Path> {
+): Effect.fn.Return<
+  DesktopEnvironment["Service"],
+  Config.ConfigError,
+  Path.Path | FileSystem.FileSystem
+> {
   const path = yield* Path.Path;
   const config = yield* DesktopConfig.DesktopConfig;
   const homeDirectory = input.homeDirectory;
@@ -158,10 +192,13 @@ const make = Effect.fn("desktop.environment.make")(function* (
       : input.platform === "darwin"
         ? path.join(homeDirectory, "Library", "Application Support")
         : Option.getOrElse(config.xdgConfigHome, () => path.join(homeDirectory, ".config"));
-  const baseDir = resolveDesktopBaseDir({
-    homeDirectory,
-    joinPath: path.join,
-    t3Home: config.t3Home,
+  const baseDir = yield* resolveDesktopBaseDirSafely({
+    candidate: resolveDesktopBaseDir({
+      homeDirectory,
+      joinPath: path.join,
+      t3Home: config.t3Home,
+    }),
+    fallback: path.join(homeDirectory, ".yc-desk"),
   });
   const rootDir = path.resolve(input.dirname, "../../..");
   const appRoot = input.isPackaged ? input.appPath : rootDir;
