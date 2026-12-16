@@ -14,3 +14,19 @@ it("refuses a t3_thread_update whose fields do not fit its action", () => {
     true,
   );
 });
+
+it("yc_team_send accepts only targetMemberId/text/replyTo/clientRequestId", () => {
+  const tool = OrchestratorToolkit.tools.yc_team_send;
+  expect(Object.keys(tool.parametersSchema.fields).sort()).toEqual([
+    "clientRequestId",
+    "replyTo",
+    "targetMemberId",
+    "text",
+  ]);
+  const decode = Schema.decodeUnknownSync(tool.parametersSchema);
+  // A forged identity (sender/room/workspace/member) is not part of the decoded value, so it can
+  // never shadow the server-resolved caller.
+  expect(
+    decode({ targetMemberId: "b", text: "hi", sender: "a", room: "r", workspace: "ws" }),
+  ).toEqual({ targetMemberId: "b", text: "hi" });
+});
