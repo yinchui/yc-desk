@@ -66,6 +66,15 @@ export class WorkspaceGuardFileReplacedError extends Schema.TaggedError<Workspac
   }
 }
 
+export class WorkspaceGuardPathChangedError extends Schema.TaggedError<WorkspaceGuardPathChangedError>()(
+  "WorkspaceGuardPathChangedError",
+  { path: Schema.String, resolvedPath: Schema.String },
+) {
+  override get message(): string {
+    return `Workspace path '${this.path}' now resolves to a different location '${this.resolvedPath}'.`;
+  }
+}
+
 export class WorkspaceGuardExternalChangeError extends Schema.TaggedError<WorkspaceGuardExternalChangeError>()(
   "WorkspaceGuardExternalChangeError",
   { path: Schema.String, backupPath: Schema.String },
@@ -89,6 +98,7 @@ export type WorkspaceGuardError =
   | WorkspaceGuardDevicePathError
   | WorkspaceGuardAdsPathError
   | WorkspaceGuardFileReplacedError
+  | WorkspaceGuardPathChangedError
   | WorkspaceGuardExternalChangeError
   | WorkspaceGuardOperationError;
 
@@ -244,6 +254,18 @@ const make = () => {
     });
   });
 
+  const resolveRealPath = Effect.fnUntraced(function* (absolute: string) {
+    return yield* Effect.tryPromise({
+      try: () => resolveNearestRealPath(absolute),
+      catch: (cause) =>
+        new WorkspaceGuardOperationError({
+          path: absolute,
+          operation: "realpath",
+          cause,
+        }),
+    });
+  });
+
   const resolve = Effect.fn("WorkspaceGuard.resolve")(function* (
     projectRoot: string,
     paths: readonly string[],
@@ -258,15 +280,7 @@ const make = () => {
           return yield* new WorkspaceGuardAdsPathError({ path: requested });
         }
         const absolute = NodePath.resolve(requested);
-        const real = yield* Effect.tryPromise({
-          try: () => resolveNearestRealPath(absolute),
-          catch: (cause) =>
-            new WorkspaceGuardOperationError({
-              path: absolute,
-              operation: "realpath",
-              cause,
-            }),
-        });
+        const real = yield* resolveRealPath(absolute);
         if (!isInsideRealRoot(root, real)) {
           return yield* new WorkspaceGuardEscapeError({
             root,
@@ -309,9 +323,23 @@ const make = () => {
     projectRoot: string,
     snapshots: readonly Snapshot[],
   ) {
-    yield* realRoot(projectRoot);
+    const root = yield* realRoot(projectRoot);
     yield* Effect.forEach(snapshots, (snap) =>
       Effect.gen(function* () {
+        const resolved = yield* resolveRealPath(snap.real);
+        if (!isInsideRealRoot(root, resolved)) {
+          return yield* new WorkspaceGuardEscapeError({
+            root,
+            path: snap.real,
+            resolvedPath: resolved,
+          });
+        }
+        if (resolved !== snap.real) {
+          return yield* new WorkspaceGuardPathChangedError({
+            path: snap.real,
+            resolvedPath: resolved,
+          });
+        }
         const current = yield* statIdentity(snap.real);
         if (
           current === null ||

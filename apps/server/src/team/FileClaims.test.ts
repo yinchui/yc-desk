@@ -68,6 +68,10 @@ test("B7 租约按规范路径确定性排序", () => {
   ]);
 });
 
+test("B7 无强制执行时仅允许隔离副本或受控合并", () => {
+  expect(FileLeaseStore.UNENFORCED_WRITE_MODES).toEqual(["isolated-copy", "controlled-merge"]);
+});
+
 const sqlite = NodeSqliteClient.layer({ filename: ":memory:" });
 const leaseLayer = FileLeaseStore.layer.pipe(Layer.provideMerge(sqlite));
 
@@ -252,6 +256,33 @@ it.effect("B7 快照后文件被替换（不同文件 ID）被拒", () =>
       expect((yield* guard.verifyBeforeWrite(root, snapshots).pipe(Effect.flip))._tag).toBe(
         "WorkspaceGuardFileReplacedError",
       );
+    }).pipe(Effect.provide(WorkspaceGuard.layer)),
+  ),
+);
+
+it.effect("B7 快照后祖先目录被换成指向外部的联接被拒", () =>
+  withTempDir((root) =>
+    Effect.gen(function* () {
+      const guard = yield* WorkspaceGuard.WorkspaceGuard;
+      const outside = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "yc-desk-b7-move-"));
+      const sub = NodePath.join(root, "sub");
+      const file = NodePath.join(sub, "file.txt");
+      NodeFS.mkdirSync(sub);
+      NodeFS.writeFileSync(file, "v1");
+      const snapshots = yield* guard.snapshot(root, [file]);
+      assert.equal(snapshots.length, 1);
+
+      try {
+        // Move the whole directory outside root, then re-point the original path at it.
+        NodeFS.renameSync(sub, NodePath.join(outside, "sub"));
+        NodeFS.symlinkSync(NodePath.join(outside, "sub"), sub, "junction");
+
+        expect((yield* guard.verifyBeforeWrite(root, snapshots).pipe(Effect.flip))._tag).toBe(
+          "WorkspaceGuardEscapeError",
+        );
+      } finally {
+        NodeFS.rmSync(outside, { recursive: true, force: true });
+      }
     }).pipe(Effect.provide(WorkspaceGuard.layer)),
   ),
 );

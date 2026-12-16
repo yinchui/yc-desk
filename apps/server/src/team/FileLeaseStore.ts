@@ -26,6 +26,14 @@ export type StopDisposition = {
   readonly terminal: boolean;
 };
 
+/**
+ * When the provider cannot enforce file isolation, the scheduler (B9) must pick
+ * one of these instead of writing the shared tree directly. B7 exposes only the
+ * allowed modes; the choice and its dispatch belong to B9.
+ */
+export const UNENFORCED_WRITE_MODES = ["isolated-copy", "controlled-merge"] as const;
+export type UnenforcedWriteMode = (typeof UNENFORCED_WRITE_MODES)[number];
+
 export class FileLeaseStopNotConfirmedError extends Schema.TaggedError<FileLeaseStopNotConfirmedError>()(
   "FileLeaseStopNotConfirmedError",
   { taskId: Schema.String },
