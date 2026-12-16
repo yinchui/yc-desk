@@ -2608,6 +2608,8 @@ export const layer: Layer.Layer<
         if (
           resumed._tag === "Failure" &&
           (resumed.failure._tag === "ProviderAdapterThreadInUseError" ||
+            Predicate.isTagged(resumed.failure, "AcpRequestError") ||
+            resumed.failure._tag === "ProviderAdapterResumeThreadError" ||
             outcomeUnknown(resumed.failure))
         ) {
           return yield* loadFromProvider(Effect.fail(resumed.failure));
