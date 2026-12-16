@@ -115,11 +115,21 @@ export class PolicyStoreInvalidPolicyError extends Schema.TaggedError<PolicyStor
   }
 }
 
+export class PolicyStoreApprovalConflictError extends Schema.TaggedError<PolicyStoreApprovalConflictError>()(
+  "PolicyStoreApprovalConflictError",
+  { workspace: Schema.String, room: Schema.String, id: Schema.String },
+) {
+  override get message(): string {
+    return `Approval ${this.id} for workspace ${this.workspace} was already recorded with a different body.`;
+  }
+}
+
 export type PolicyStoreError =
   | PolicyStoreNotUserError
   | PolicyStoreInvalidLevelError
   | PolicyStoreMissingDeadlineError
   | PolicyStoreInvalidPolicyError
+  | PolicyStoreApprovalConflictError
   | SqlError.SqlError;
 
 type ApprovalRecord = {
@@ -207,8 +217,14 @@ const parseApproval = (raw: string): ApprovalRecord | null => {
 
 const encodeJson = (value: unknown): string => JSON.stringify(value);
 
-const approvalId = (taskId: string, attempt: number, actionDigest: string) =>
-  `approve:${taskId}:${attempt}:${actionDigest}`;
+const approvalId = (
+  taskId: string,
+  attempt: number,
+  actionDigest: string,
+  planVersion: number,
+  policyVersion: number,
+  expiresAt: number,
+) => `approve:${taskId}:${attempt}:${actionDigest}:${planVersion}:${policyVersion}:${expiresAt}`;
 
 /** A write is allowed only when every declared restriction is provider-enforceable. */
 const canEnforce = (provider: ProviderCapability, restrictions: Restrictions, write: boolean) => {
@@ -310,10 +326,30 @@ const make = Effect.gen(function* () {
           policyVersion: current.version,
           expiresAt: input.expiresAt,
         };
+        const id = approvalId(
+          record.taskId,
+          record.attempt,
+          record.actionDigest,
+          record.planVersion,
+          record.policyVersion,
+          record.expiresAt,
+        );
+        const body = encodeJson(record);
+        const existing = yield* sql<{ readonly body: string }>`
+          SELECT body FROM yc_event
+          WHERE workspace = ${input.workspace} AND room = ${input.room} AND id = ${id}`;
+        if (existing.length > 0) {
+          if (existing[0]!.body === body) return;
+          return yield* new PolicyStoreApprovalConflictError({
+            workspace: input.workspace,
+            room: input.room,
+            id,
+          });
+        }
         yield* sql`
           INSERT INTO yc_event (workspace, room, id, body)
-          VALUES (${input.workspace}, ${input.room}, ${approvalId(input.taskId, input.attempt, input.actionDigest)}, ${encodeJson(record)})
-          ON CONFLICT(workspace, room, id) DO UPDATE SET body = excluded.body`;
+          VALUES (${input.workspace}, ${input.room}, ${id}, ${body})
+          ON CONFLICT(workspace, room, id) DO NOTHING`;
         return;
       }),
     );
@@ -321,6 +357,13 @@ const make = Effect.gen(function* () {
 
   const evaluate = Effect.fn("PolicyStore.evaluate")(function* (input: EvaluationInput) {
     const current = yield* loadPolicy(input.workspace);
+    if (!isLevel(input.level)) {
+      return yield* new PolicyStoreInvalidLevelError({
+        workspace: input.workspace,
+        level: input.level,
+      });
+    }
+    const level = Math.min(input.level, current.level);
     let approved = false;
     if (
       input.taskId !== null &&
@@ -328,16 +371,26 @@ const make = Effect.gen(function* () {
       input.actionDigest !== null &&
       input.planVersion !== null
     ) {
+      const taskId = input.taskId;
+      const attempt = input.attempt;
+      const actionDigest = input.actionDigest;
+      const planVersion = input.planVersion;
       const rows = yield* sql<{ readonly body: string }>`
         SELECT body FROM yc_event
         WHERE workspace = ${input.workspace} AND room = ${input.room}
-          AND id = ${approvalId(input.taskId, input.attempt, input.actionDigest)}`;
-      const record = rows.length > 0 ? parseApproval(rows[0]!.body) : null;
-      approved =
-        record !== null &&
-        record.planVersion === input.planVersion &&
-        record.policyVersion === current.version &&
-        record.expiresAt > input.now;
+          AND id LIKE 'approve:%'`;
+      approved = rows.some((row) => {
+        const record = parseApproval(row.body);
+        return (
+          record !== null &&
+          record.taskId === taskId &&
+          record.attempt === attempt &&
+          record.actionDigest === actionDigest &&
+          record.planVersion === planVersion &&
+          record.policyVersion === current.version &&
+          record.expiresAt > input.now
+        );
+      });
     }
     const allowed = canEnforce(input.provider, current.restrictions, input.write);
     const completionReached =
@@ -348,7 +401,7 @@ const make = Effect.gen(function* () {
       !completionReached && (current.deadline === null || input.now <= current.deadline);
     const verdict = authorize({
       mode: current.mode,
-      level: input.level,
+      level,
       allowed,
       write: input.write,
       sensitive: input.sensitive,

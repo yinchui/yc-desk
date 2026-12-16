@@ -29,6 +29,7 @@ export type Policy = {
 export function authorize(p: Policy): Verdict {
   if (!p.allowed || !p.inWindow || (p.level === 0 && p.write)) return "deny";
   if (p.sensitive && !p.approved) return "ask";
+  if (p.level === 3 && p.write && !p.planned && !p.approved) return "ask";
   if (p.mode === "B" || !p.write || p.approved) return "run";
   return p.level === 1 || (p.level === 2 && !p.planned) ? "ask" : "run";
 }
