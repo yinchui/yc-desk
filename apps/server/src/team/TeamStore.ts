@@ -19,6 +19,7 @@ import {
   encodeDeliveryEvent,
   type DeliveryState,
 } from "./Delivery.ts";
+import { sortClaims, type Claim } from "./FileClaims.ts";
 import { gate, type Choice, type Setup } from "./SetupGate.ts";
 
 // Shared port types, consumed by the delivery/execution/recovery tasks (B8/B9/B11).
@@ -30,6 +31,51 @@ export type Attempt = TeamScope & {
   readonly revision: number;
 };
 export type Ticket = Attempt & { readonly input: ThreadManagementSendInput };
+
+/** B9 task rows share `yc_task` with B7 leases under a distinct id prefix, so neither clobbers the other. */
+export const TASK_PREFIX = "task:";
+
+export type TaskState =
+  | "queued"
+  | "claimed"
+  | "running"
+  | "review"
+  | "accepted"
+  | "failed"
+  | "blocked";
+
+/** A task as authored by a planner or manual breakdown, before any execution state exists. */
+export type NewTask = {
+  readonly id: string;
+  readonly title: string;
+  readonly member: string;
+  readonly deps: readonly string[];
+  readonly reviewer: string | null;
+  readonly files: readonly Claim[];
+};
+
+/** A task with its persisted execution state. `revision` guards optimistic transitions. */
+export type TaskRecord = NewTask & {
+  readonly state: TaskState;
+  readonly attempt: number;
+  readonly revision: number;
+  readonly artifact: string | null;
+  readonly error: string | null;
+};
+
+export type ReviewResult = { readonly task: TaskRecord; readonly summary: boolean };
+
+/** Claims a queued task and reserves its member delivery in one transaction. */
+export type ClaimTaskReserveInput = ReserveDeliveryInput & {
+  readonly taskId: string;
+  readonly taskRevision: number;
+};
+
+export type ClaimTaskReserveResult = {
+  readonly task: TaskRecord | null;
+  readonly reserved: boolean;
+  readonly binding: "bound" | "replaced" | "unchanged";
+};
 
 export type ReserveDeliveryInput = {
   readonly scope: TeamScope;
@@ -102,12 +148,74 @@ export class TeamStoreCorruptDeliveryError extends Schema.TaggedError<TeamStoreC
   }
 }
 
+export class TeamStoreTaskNotFoundError extends Schema.TaggedError<TeamStoreTaskNotFoundError>()(
+  "TeamStoreTaskNotFoundError",
+  { workspace: Schema.String, room: Schema.String, id: Schema.String },
+) {
+  override get message(): string {
+    return `Team task ${this.id} in room ${this.room} does not exist.`;
+  }
+}
+
+export class TeamStoreTaskRevisionConflictError extends Schema.TaggedError<TeamStoreTaskRevisionConflictError>()(
+  "TeamStoreTaskRevisionConflictError",
+  {
+    workspace: Schema.String,
+    room: Schema.String,
+    id: Schema.String,
+    revision: Schema.Int,
+    actual: Schema.Int,
+  },
+) {
+  override get message(): string {
+    return `Team task ${this.id} moved from revision ${this.revision} to ${this.actual}; re-read before transitioning.`;
+  }
+}
+
+export class TeamStoreTaskStateError extends Schema.TaggedError<TeamStoreTaskStateError>()(
+  "TeamStoreTaskStateError",
+  {
+    workspace: Schema.String,
+    room: Schema.String,
+    id: Schema.String,
+    state: Schema.String,
+    expected: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `Team task ${this.id} is ${this.state}; expected ${this.expected}.`;
+  }
+}
+
+export class TeamStoreTaskConflictError extends Schema.TaggedError<TeamStoreTaskConflictError>()(
+  "TeamStoreTaskConflictError",
+  { workspace: Schema.String, room: Schema.String, id: Schema.String },
+) {
+  override get message(): string {
+    return `Team task ${this.id} in room ${this.room} already exists with a different body.`;
+  }
+}
+
+export class TeamStoreTaskCorruptError extends Schema.TaggedError<TeamStoreTaskCorruptError>()(
+  "TeamStoreTaskCorruptError",
+  { workspace: Schema.String, room: Schema.String, id: Schema.String },
+) {
+  override get message(): string {
+    return `Team task ${this.id} in room ${this.room} has an invalid stored body.`;
+  }
+}
+
 export type TeamStoreError =
   | TeamStoreVersionConflictError
   | TeamStoreRequestConflictError
   | TeamStoreEventConflictError
   | TeamStoreNotFoundError
   | TeamStoreCorruptDeliveryError
+  | TeamStoreTaskNotFoundError
+  | TeamStoreTaskRevisionConflictError
+  | TeamStoreTaskStateError
+  | TeamStoreTaskConflictError
+  | TeamStoreTaskCorruptError
   | SqlError.SqlError;
 
 export type RequestState = "pending" | "team-ready" | "solo-ready";
@@ -134,6 +242,87 @@ const NEW_POLICY = "{}";
 
 const encodeThreadArchiveBody = (member: string, thread: string, replacedBy: string): string =>
   JSON.stringify({ type: "thread-archived", member, thread, replacedBy });
+
+const encodeSummary = (accepted: readonly string[]): string =>
+  JSON.stringify({ type: "summary", accepted: [...accepted].sort() });
+
+const TASK_STATES: readonly string[] = [
+  "queued",
+  "claimed",
+  "running",
+  "review",
+  "accepted",
+  "failed",
+  "blocked",
+];
+
+const isTaskState = (value: unknown): value is TaskState =>
+  typeof value === "string" && TASK_STATES.includes(value);
+
+const isClaim = (value: unknown): value is Claim =>
+  typeof value === "object" &&
+  value !== null &&
+  "path" in value &&
+  typeof (value as { path: unknown }).path === "string" &&
+  "write" in value &&
+  typeof (value as { write: unknown }).write === "boolean";
+
+type TaskBody = {
+  readonly title: string;
+  readonly member: string;
+  readonly deps: readonly string[];
+  readonly reviewer: string | null;
+  readonly files: readonly Claim[];
+  readonly state: TaskState;
+  readonly attempt: number;
+  readonly artifact: string | null;
+  readonly error: string | null;
+};
+
+const taskBodyOf = (task: TaskRecord): TaskBody => ({
+  title: task.title,
+  member: task.member,
+  deps: task.deps,
+  reviewer: task.reviewer,
+  files: task.files,
+  state: task.state,
+  attempt: task.attempt,
+  artifact: task.artifact,
+  error: task.error,
+});
+
+const encodeTaskBody = (body: TaskBody): string =>
+  JSON.stringify({ ...body, files: sortClaims(body.files) });
+
+const decodeTaskBody = (raw: string): TaskBody | null => {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof value !== "object" || value === null) return null;
+  const o = value as Record<string, unknown>;
+  if (typeof o.title !== "string" || typeof o.member !== "string") return null;
+  if (!Array.isArray(o.deps) || !o.deps.every((d) => typeof d === "string")) return null;
+  if (o.reviewer !== null && typeof o.reviewer !== "string") return null;
+  if (!Array.isArray(o.files) || !o.files.every(isClaim)) return null;
+  if (!isTaskState(o.state)) return null;
+  if (typeof o.attempt !== "number" || !Number.isInteger(o.attempt)) return null;
+  if (o.artifact !== null && typeof o.artifact !== "string") return null;
+  if (o.error !== null && typeof o.error !== "string") return null;
+  return {
+    title: o.title,
+    member: o.member,
+    deps: o.deps,
+    reviewer: o.reviewer,
+    files: o.files,
+    state: o.state,
+    attempt: o.attempt,
+    artifact: o.artifact,
+    error: o.error,
+  };
+};
 
 export class TeamStore extends Context.Service<
   TeamStore,
@@ -212,6 +401,54 @@ export class TeamStore extends Context.Service<
     ) => Effect.Effect<void, TeamStoreError>;
     /** Replays unacknowledged attempts (pending/claimed) after a restart. */
     readonly recover: (scope: TeamScope) => Effect.Effect<readonly Ticket[], TeamStoreError>;
+    /** Persists a validated task graph (queued, attempt 1). Replays an identical graph. */
+    readonly createTasks: (
+      scope: TeamScope,
+      tasks: readonly NewTask[],
+    ) => Effect.Effect<readonly TaskRecord[], TeamStoreError>;
+    /** Reads every B9 task in the room, deterministic id order, never B7 `lease:` rows. */
+    readonly readTasks: (scope: TeamScope) => Effect.Effect<readonly TaskRecord[], TeamStoreError>;
+    /** Conditional queued -> claimed; null when the task was already claimed or moved on. */
+    readonly claimTask: (
+      scope: TeamScope,
+      id: string,
+      revision: number,
+    ) => Effect.Effect<TaskRecord | null, TeamStoreError>;
+    /** claimed -> running, only once the member actually started; idempotent for running. */
+    readonly startTask: (
+      scope: TeamScope,
+      id: string,
+      revision: number,
+    ) => Effect.Effect<TaskRecord, TeamStoreError>;
+    /** running -> review; late events from an older attempt are ignored. */
+    readonly finishTask: (
+      scope: TeamScope,
+      id: string,
+      attempt: number,
+      revision: number,
+      artifact: string,
+    ) => Effect.Effect<TaskRecord, TeamStoreError>;
+    /** claimed|running -> failed; failure blocks only successors. */
+    readonly failTask: (
+      scope: TeamScope,
+      id: string,
+      attempt: number,
+      revision: number,
+      error: string,
+    ) => Effect.Effect<TaskRecord, TeamStoreError>;
+    /** review -> accepted (no attempt bump) or review -> queued (attempt + 1). */
+    readonly reviewTask: (
+      scope: TeamScope,
+      id: string,
+      attempt: number,
+      revision: number,
+      accepted: boolean,
+      opinion: string,
+    ) => Effect.Effect<ReviewResult, TeamStoreError>;
+    /** queued -> claimed plus delivery row + binding + event, all in one transaction. */
+    readonly claimTaskAndReserve: (
+      input: ClaimTaskReserveInput,
+    ) => Effect.Effect<ClaimTaskReserveResult, TeamStoreError>;
   }
 >()("t3/team/TeamStore") {}
 
@@ -566,6 +803,381 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const loadTask = Effect.fn("TeamStore.loadTask")(function* (scope: TeamScope, id: string) {
+    const rows = yield* sql<{ readonly revision: number; readonly body: string }>`
+      SELECT revision, body FROM yc_task
+      WHERE workspace = ${scope.workspace} AND room = ${scope.room} AND id = ${TASK_PREFIX + id}`;
+    if (rows.length === 0) {
+      return yield* new TeamStoreTaskNotFoundError({
+        workspace: scope.workspace,
+        room: scope.room,
+        id,
+      });
+    }
+    const body = decodeTaskBody(rows[0]!.body);
+    if (body === null) {
+      return yield* new TeamStoreTaskCorruptError({
+        workspace: scope.workspace,
+        room: scope.room,
+        id,
+      });
+    }
+    return { ...body, id, revision: rows[0]!.revision } satisfies TaskRecord;
+  });
+
+  const updateTaskRow = (scope: TeamScope, id: string, revision: number, body: TaskBody) =>
+    sql<{ readonly revision: number }>`
+      UPDATE yc_task SET revision = revision + 1, body = ${encodeTaskBody(body)}
+      WHERE workspace = ${scope.workspace} AND room = ${scope.room} AND id = ${TASK_PREFIX + id}
+        AND revision = ${revision}
+      RETURNING revision`;
+
+  const readTasks = Effect.fn("TeamStore.readTasks")(function* (scope: TeamScope) {
+    const rows = yield* sql<{
+      readonly id: string;
+      readonly revision: number;
+      readonly body: string;
+    }>`
+      SELECT id, revision, body FROM yc_task
+      WHERE workspace = ${scope.workspace} AND room = ${scope.room} AND id LIKE ${TASK_PREFIX + "%"}
+      ORDER BY id`;
+    return yield* Effect.forEach(rows, (row) =>
+      Effect.gen(function* () {
+        const body = decodeTaskBody(row.body);
+        if (body === null) {
+          return yield* new TeamStoreTaskCorruptError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id: row.id.slice(TASK_PREFIX.length),
+          });
+        }
+        return {
+          ...body,
+          id: row.id.slice(TASK_PREFIX.length),
+          revision: row.revision,
+        } satisfies TaskRecord;
+      }),
+    );
+  });
+
+  const createTasks = Effect.fn("TeamStore.createTasks")(function* (
+    scope: TeamScope,
+    tasks: readonly NewTask[],
+  ) {
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        for (const task of tasks) {
+          const body = encodeTaskBody({
+            title: task.title,
+            member: task.member,
+            deps: task.deps,
+            reviewer: task.reviewer,
+            files: task.files,
+            state: "queued",
+            attempt: 1,
+            artifact: null,
+            error: null,
+          });
+          const existing = yield* sql<{ readonly body: string }>`
+            SELECT body FROM yc_task
+            WHERE workspace = ${scope.workspace} AND room = ${scope.room} AND id = ${TASK_PREFIX + task.id}`;
+          if (existing.length > 0) {
+            if (existing[0]!.body === body) continue;
+            return yield* new TeamStoreTaskConflictError({
+              workspace: scope.workspace,
+              room: scope.room,
+              id: task.id,
+            });
+          }
+          yield* sql`
+            INSERT INTO yc_task (workspace, room, id, revision, body)
+            VALUES (${scope.workspace}, ${scope.room}, ${TASK_PREFIX + task.id}, 0, ${body})`;
+        }
+        return yield* readTasks(scope);
+      }),
+    );
+  });
+
+  const claimTask = Effect.fn("TeamStore.claimTask")(function* (
+    scope: TeamScope,
+    id: string,
+    revision: number,
+  ) {
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const task = yield* loadTask(scope, id);
+        if (task.revision !== revision) {
+          return yield* new TeamStoreTaskRevisionConflictError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            revision,
+            actual: task.revision,
+          });
+        }
+        if (task.state !== "queued") return null;
+        const updated = yield* updateTaskRow(
+          scope,
+          id,
+          revision,
+          taskBodyOf({ ...task, state: "claimed" }),
+        );
+        if (updated.length === 0) {
+          return yield* new TeamStoreTaskRevisionConflictError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            revision,
+            actual: task.revision,
+          });
+        }
+        return { ...task, state: "claimed" as const, revision: updated[0]!.revision };
+      }),
+    );
+  });
+
+  const startTask = Effect.fn("TeamStore.startTask")(function* (
+    scope: TeamScope,
+    id: string,
+    revision: number,
+  ) {
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const task = yield* loadTask(scope, id);
+        if (task.revision !== revision) {
+          return yield* new TeamStoreTaskRevisionConflictError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            revision,
+            actual: task.revision,
+          });
+        }
+        if (task.state === "running") return task;
+        if (task.state !== "claimed") {
+          return yield* new TeamStoreTaskStateError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            state: task.state,
+            expected: "claimed",
+          });
+        }
+        const updated = yield* updateTaskRow(
+          scope,
+          id,
+          revision,
+          taskBodyOf({ ...task, state: "running" }),
+        );
+        if (updated.length === 0) {
+          return yield* new TeamStoreTaskRevisionConflictError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            revision,
+            actual: task.revision,
+          });
+        }
+        return { ...task, state: "running" as const, revision: updated[0]!.revision };
+      }),
+    );
+  });
+
+  const finishTask = Effect.fn("TeamStore.finishTask")(function* (
+    scope: TeamScope,
+    id: string,
+    attempt: number,
+    revision: number,
+    artifact: string,
+  ) {
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const task = yield* loadTask(scope, id);
+        if (task.attempt !== attempt) return task;
+        if (task.revision !== revision) {
+          return yield* new TeamStoreTaskRevisionConflictError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            revision,
+            actual: task.revision,
+          });
+        }
+        if (task.state === "review") return task;
+        if (task.state !== "running") {
+          return yield* new TeamStoreTaskStateError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            state: task.state,
+            expected: "running",
+          });
+        }
+        const updated = yield* updateTaskRow(
+          scope,
+          id,
+          revision,
+          taskBodyOf({ ...task, state: "review", artifact }),
+        );
+        if (updated.length === 0) {
+          return yield* new TeamStoreTaskRevisionConflictError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            revision,
+            actual: task.revision,
+          });
+        }
+        return { ...task, state: "review" as const, artifact, revision: updated[0]!.revision };
+      }),
+    );
+  });
+
+  const failTask = Effect.fn("TeamStore.failTask")(function* (
+    scope: TeamScope,
+    id: string,
+    attempt: number,
+    revision: number,
+    error: string,
+  ) {
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const task = yield* loadTask(scope, id);
+        if (task.attempt !== attempt) return task;
+        if (task.revision !== revision) {
+          return yield* new TeamStoreTaskRevisionConflictError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            revision,
+            actual: task.revision,
+          });
+        }
+        if (task.state === "failed") return task;
+        if (task.state !== "claimed" && task.state !== "running") {
+          return yield* new TeamStoreTaskStateError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            state: task.state,
+            expected: "claimed|running",
+          });
+        }
+        const updated = yield* updateTaskRow(
+          scope,
+          id,
+          revision,
+          taskBodyOf({ ...task, state: "failed", error }),
+        );
+        if (updated.length === 0) {
+          return yield* new TeamStoreTaskRevisionConflictError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            revision,
+            actual: task.revision,
+          });
+        }
+        return { ...task, state: "failed" as const, error, revision: updated[0]!.revision };
+      }),
+    );
+  });
+
+  const reviewTask = Effect.fn("TeamStore.reviewTask")(function* (
+    scope: TeamScope,
+    id: string,
+    attempt: number,
+    revision: number,
+    accepted: boolean,
+    opinion: string,
+  ) {
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const task = yield* loadTask(scope, id);
+        // A late event from an older attempt never rewrites the newer attempt.
+        if (task.attempt !== attempt) return { task, summary: false };
+        if (task.revision !== revision) {
+          return yield* new TeamStoreTaskRevisionConflictError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            revision,
+            actual: task.revision,
+          });
+        }
+        // Duplicate review (already accepted, or already rejected back to queued) is a no-op.
+        if (task.state === "accepted" || task.state === "queued") return { task, summary: false };
+        if (task.state !== "review") {
+          return yield* new TeamStoreTaskStateError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            state: task.state,
+            expected: "review",
+          });
+        }
+        const next: TaskRecord = accepted
+          ? { ...task, state: "accepted" }
+          : { ...task, state: "queued", attempt: task.attempt + 1, error: opinion };
+        const updated = yield* updateTaskRow(scope, id, revision, taskBodyOf(next));
+        if (updated.length === 0) {
+          return yield* new TeamStoreTaskRevisionConflictError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            revision,
+            actual: task.revision,
+          });
+        }
+        const result = { ...next, revision: updated[0]!.revision };
+        if (!accepted) return { task: result, summary: false };
+        // Acceptance releases dependents and, once every task is accepted, emits one summary.
+        const all = yield* readTasks(scope);
+        const summary = all.every((t) => t.state === "accepted");
+        if (summary) {
+          yield* postEvent(scope, "summary", encodeSummary(all.map((t) => t.id)));
+        }
+        return { task: result, summary };
+      }),
+    );
+  });
+
+  const claimTaskAndReserve = Effect.fn("TeamStore.claimTaskAndReserve")(function* (
+    input: ClaimTaskReserveInput,
+  ) {
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const claimed = yield* claimTask(input.scope, input.taskId, input.taskRevision);
+        if (claimed === null) {
+          return { task: null, reserved: false, binding: "unchanged" as const };
+        }
+        const reserved = yield* reserveDelivery(
+          input.scope.workspace,
+          input.scope.room,
+          input.message,
+          input.member,
+          input.attempt,
+          input.command,
+        );
+        const binding = yield* bindThread(input.scope, input.member, input.thread);
+        yield* postEvent(
+          input.scope,
+          input.message,
+          encodeDeliveryEvent({
+            type: "delivery",
+            message: input.message,
+            text: input.text,
+            projectId: input.projectId,
+            modelSelection: input.modelSelection,
+            createdBy: input.createdBy,
+            creationSource: input.creationSource,
+          }),
+        );
+        return { task: claimed, reserved, binding };
+      }),
+    );
+  });
+
   return TeamStore.of({
     decide,
     post,
@@ -581,6 +1193,14 @@ const make = Effect.gen(function* () {
     claim,
     record,
     recover,
+    createTasks,
+    readTasks,
+    claimTask,
+    startTask,
+    finishTask,
+    failTask,
+    reviewTask,
+    claimTaskAndReserve,
   });
 });
 
