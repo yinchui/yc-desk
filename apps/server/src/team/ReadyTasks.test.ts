@@ -138,9 +138,14 @@ test("B9 简单问题直投与手工拆解", () => {
 });
 
 const sqlite = NodeSqliteClient.layer({ filename: ":memory:" });
-// One shared in-memory connection backs both TeamStore and FileLeaseStore (they share yc_task).
+// One shared in-memory connection backs TeamStore and FileLeaseStore (they share yc_task).
 const persistenceLayer = Layer.provideMerge(
   Layer.merge(TeamStore.layer, FileLeaseStore.layer),
+  sqlite,
+);
+// The same single connection also backs the real PolicyStore for policy-enforcement tests.
+const policyPersistenceLayer = Layer.provideMerge(
+  Layer.merge(TeamStore.layer, Layer.merge(FileLeaseStore.layer, PolicyStore.layer)),
   sqlite,
 );
 
@@ -267,7 +272,7 @@ it.effect("B9 验收通过释放依赖并只生成一次汇总事件", () =>
       assert.equal(last.summary, true);
 
       const events = yield* sql<{ readonly body: string }>`
-        SELECT body FROM yc_event WHERE workspace = ${SCOPE.workspace} AND room = ${SCOPE.room} AND id = 'summary'`;
+        SELECT body FROM yc_event WHERE workspace = ${SCOPE.workspace} AND room = ${SCOPE.room} AND id = 'summary:b'`;
       assert.equal(events.length, 1);
       const body = JSON.parse(events[0]!.body) as {
         readonly type: string;
@@ -279,7 +284,7 @@ it.effect("B9 验收通过释放依赖并只生成一次汇总事件", () =>
       // replay is idempotent: no second summary row
       yield* store.reviewTask(SCOPE, "b", 1, last.task.revision, true, "");
       const again =
-        yield* sql`SELECT id FROM yc_event WHERE workspace = ${SCOPE.workspace} AND room = ${SCOPE.room} AND id = 'summary'`;
+        yield* sql`SELECT id FROM yc_event WHERE workspace = ${SCOPE.workspace} AND room = ${SCOPE.room} AND id = 'summary:b'`;
       assert.equal(again.length, 1);
     }),
   ),
@@ -377,6 +382,7 @@ type BridgeOptions = {
   state?: { deliverCalls: number };
   onStart?: (member: string) => Promise<void>;
   status?: (member: string) => "sent" | "blocked";
+  capture?: (request: ThreadBridge.DeliverRequest) => void;
 };
 
 const makeFakeBridge = (options: BridgeOptions = {}) => {
@@ -385,6 +391,7 @@ const makeFakeBridge = (options: BridgeOptions = {}) => {
     deliver: (request: ThreadBridge.DeliverRequest) =>
       Effect.gen(function* () {
         state.deliverCalls += 1;
+        options.capture?.(request);
         if (options.onStart) yield* Effect.promise(() => options.onStart!(request.member));
         const status = options.status?.(request.member) ?? "sent";
         return {
@@ -403,40 +410,80 @@ const makeFakeBridge = (options: BridgeOptions = {}) => {
   } as unknown as ThreadBridge.ThreadBridge["Service"];
 };
 
-const makeFakePolicy = (verdict: "run" | "ask" | "deny" = "run") =>
+const makeFakePolicy = (
+  options: {
+    verdict?: "run" | "ask" | "deny" | undefined;
+    onEvaluate?: ((input: PolicyStore.EvaluationInput) => void) | undefined;
+  } = {},
+) =>
   ({
-    evaluate: () => Effect.succeed({ verdict, stopRequested: false }),
+    evaluate: (input: PolicyStore.EvaluationInput) => {
+      options.onEvaluate?.(input);
+      return Effect.succeed({ verdict: options.verdict ?? "run", stopRequested: false });
+    },
   }) as unknown as PolicyStore.PolicyStore["Service"];
 
 type SchedulerEnv = {
   bridge?: BridgeOptions;
   verdict?: "run" | "ask" | "deny";
   planner?: Scheduler.PlannerBreakdown | null;
+  policyOnEvaluate?: (input: PolicyStore.EvaluationInput) => void;
   runtime?: {
     wholeMachine?: number;
     perInstance?: (instance: string) => number;
     isolation?: boolean;
+    capability?: (instance: string) => PolicyStore.ProviderCapability;
   };
 };
 
-const provideScheduler = (env: SchedulerEnv = {}) => {
-  const bridge = makeFakeBridge(env.bridge);
-  const policy = makeFakePolicy(env.verdict ?? "run");
-  const plannerLayer = Layer.succeed(Scheduler.Planner, {
-    plan: () => Effect.succeed(env.planner ?? null),
-  });
-  const runtimeLayer = Layer.succeed(Scheduler.SchedulerRuntime, {
+const bridgeLayer = (env: SchedulerEnv) =>
+  Layer.succeed(ThreadBridge.ThreadBridge, makeFakeBridge(env.bridge));
+
+const plannerLayer = (env: SchedulerEnv) =>
+  Layer.succeed(Scheduler.Planner, { plan: () => Effect.succeed(env.planner ?? null) });
+
+const runtimeLayer = (env: SchedulerEnv) =>
+  Layer.succeed(Scheduler.SchedulerRuntime, {
     wholeMachineSlots: () => Effect.succeed(env.runtime?.wholeMachine ?? 2),
     perInstanceSlots: (instance: string) =>
       Effect.succeed(env.runtime?.perInstance?.(instance) ?? 2),
     isolationEnforced: () => Effect.succeed(env.runtime?.isolation ?? true),
+    providerCapability: (instance: string) =>
+      Effect.succeed(
+        env.runtime?.capability?.(instance) ?? {
+          runtimeMode: false,
+          toolAllowlist: false,
+          resourceBounds: false,
+        },
+      ),
   });
+
+const provideScheduler = (env: SchedulerEnv = {}) => {
   const schedulerLayer = Scheduler.layer.pipe(
     Layer.provideMerge(persistenceLayer),
-    Layer.provide(Layer.succeed(ThreadBridge.ThreadBridge, bridge)),
-    Layer.provide(Layer.succeed(PolicyStore.PolicyStore, policy)),
-    Layer.provide(plannerLayer),
-    Layer.provide(runtimeLayer),
+    Layer.provide(bridgeLayer(env)),
+    Layer.provide(
+      Layer.succeed(
+        PolicyStore.PolicyStore,
+        makeFakePolicy({ verdict: env.verdict, onEvaluate: env.policyOnEvaluate }),
+      ),
+    ),
+    Layer.provide(plannerLayer(env)),
+    Layer.provide(runtimeLayer(env)),
+  );
+  return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      return yield* effect;
+    }).pipe(Effect.provide(schedulerLayer));
+};
+
+const provideSchedulerRealPolicy = (env: SchedulerEnv = {}) => {
+  const schedulerLayer = Scheduler.layer.pipe(
+    Layer.provideMerge(policyPersistenceLayer),
+    Layer.provide(bridgeLayer(env)),
+    Layer.provide(plannerLayer(env)),
+    Layer.provide(runtimeLayer(env)),
   );
   return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Effect.gen(function* () {
@@ -771,6 +818,342 @@ it.effect("B9 仅实际启动才显示 running，投递被阻塞保持 claimed",
         tasks.map((t) => t.state),
         ["claimed", "claimed"],
       );
+    }),
+  ),
+);
+
+const writeTaskBreakdown = (): Scheduler.PlannerBreakdown => ({
+  tasks: [
+    {
+      id: "a",
+      title: "A",
+      member: "m1",
+      deps: [],
+      reviewer: "m1",
+      files: [{ path: "D:/P/x", write: true }],
+    },
+  ],
+});
+
+const acceptTask = (store: TeamStore.TeamStore["Service"], id: string) =>
+  Effect.gen(function* () {
+    const task = (yield* store.readTasks(SCOPE)).find((t) => t.id === id)!;
+    const claimed = (yield* store.claimTask(SCOPE, id, task.revision))!;
+    const running = yield* store.startTask(SCOPE, id, claimed.revision);
+    const reviewed = yield* store.finishTask(SCOPE, id, task.attempt, running.revision, "artifact");
+    return yield* store.reviewTask(SCOPE, id, task.attempt, reviewed.revision, true, "");
+  });
+
+it.effect("B9 剩余容量：额满不再领取，完成后释放一个槽", () =>
+  provideScheduler({
+    planner: {
+      tasks: [
+        { id: "a", title: "A", member: "m1", deps: [], reviewer: "m1", files: [] },
+        { id: "b", title: "B", member: "m2", deps: [], reviewer: "m1", files: [] },
+        { id: "c", title: "C", member: "m1", deps: [], reviewer: "m1", files: [] },
+      ],
+    },
+    runtime: { wholeMachine: 2, perInstance: () => 2 },
+  })(
+    Effect.gen(function* () {
+      const scheduler = yield* Scheduler.Scheduler;
+      const store = yield* TeamStore.TeamStore;
+      const first = yield* scheduler.dispatch(makeRequest());
+      assert.equal(first.kind, "graph");
+      if (first.kind !== "graph") return;
+      assert.deepEqual(first.started.map((s) => s.task.id).toSorted(), ["a", "b"]);
+
+      const again = yield* scheduler.drain(makeRequest());
+      assert.equal(again.started.length, 0);
+
+      const tasks = yield* store.readTasks(SCOPE);
+      const a = tasks.find((t) => t.id === "a")!;
+      const aReview = yield* scheduler.complete({
+        scope: SCOPE,
+        taskId: "a",
+        attempt: a.attempt,
+        revision: a.revision,
+        artifact: "x",
+      });
+      yield* scheduler.review({
+        scope: SCOPE,
+        taskId: "a",
+        attempt: a.attempt,
+        revision: aReview.revision,
+        accepted: true,
+        opinion: "",
+      });
+      const third = yield* scheduler.drain(makeRequest());
+      assert.deepEqual(
+        third.started.map((s) => s.task.id),
+        ["c"],
+      );
+    }),
+  ),
+);
+
+it.effect("B9 隔离未强制时写任务无隔离目标不投递", () => {
+  const state = { deliverCalls: 0 };
+  const provide = provideScheduler({
+    bridge: { state },
+    planner: writeTaskBreakdown(),
+    runtime: { isolation: false },
+  });
+  return provide(
+    Effect.gen(function* () {
+      const scheduler = yield* Scheduler.Scheduler;
+      const store = yield* TeamStore.TeamStore;
+      const result = yield* scheduler.dispatch(makeRequest({ worktreePath: null }));
+      assert.equal(result.kind, "graph");
+      if (result.kind !== "graph") return;
+      assert.equal(result.started.length, 0);
+      assert.equal(state.deliverCalls, 0);
+      assert.deepEqual(result.blocked, [{ id: "a", reason: "awaiting-isolation" }]);
+      const tasks = yield* store.readTasks(SCOPE);
+      assert.equal(tasks[0]!.state, "queued");
+    }),
+  );
+});
+
+it.effect("B9 隔离未强制时写任务仅在隔离目标上投递", () => {
+  const state = { deliverCalls: 0 };
+  let captured: ThreadBridge.DeliverRequest | undefined;
+  const provide = provideScheduler({
+    bridge: { state, capture: (request) => (captured = request) },
+    planner: writeTaskBreakdown(),
+    runtime: { isolation: false },
+  });
+  return provide(
+    Effect.gen(function* () {
+      const scheduler = yield* Scheduler.Scheduler;
+      const result = yield* scheduler.dispatch(makeRequest({ worktreePath: "D:/worktrees/ws-a" }));
+      assert.equal(result.kind, "graph");
+      if (result.kind !== "graph") return;
+      assert.equal(result.started.length, 1);
+      assert.equal(state.deliverCalls, 1);
+      assert.equal(captured!.worktreePath, "D:/worktrees/ws-a");
+    }),
+  );
+});
+
+it.effect("B9 隔离未强制时只读任务允许直投", () => {
+  const state = { deliverCalls: 0 };
+  const provide = provideScheduler({
+    bridge: { state },
+    planner: {
+      tasks: [
+        {
+          id: "a",
+          title: "A",
+          member: "m1",
+          deps: [],
+          reviewer: "m1",
+          files: [{ path: "D:/P/x", write: false }],
+        },
+      ],
+    },
+    runtime: { isolation: false },
+  });
+  return provide(
+    Effect.gen(function* () {
+      const scheduler = yield* Scheduler.Scheduler;
+      const result = yield* scheduler.dispatch(makeRequest({ worktreePath: null }));
+      assert.equal(result.kind, "graph");
+      if (result.kind !== "graph") return;
+      assert.equal(result.started.length, 1);
+      assert.equal(state.deliverCalls, 1);
+    }),
+  );
+});
+
+it.effect("B9 租约仅在真实 fail 转换时释放", () =>
+  provideScheduler({ planner: writeTaskBreakdown() })(
+    Effect.gen(function* () {
+      const scheduler = yield* Scheduler.Scheduler;
+      const store = yield* TeamStore.TeamStore;
+      const leases = yield* FileLeaseStore.FileLeaseStore;
+      const leaseKey = { workspace: SCOPE.workspace, room: SCOPE.room, taskId: "a" };
+
+      yield* scheduler.dispatch(makeRequest());
+      assert.equal((yield* leases.check(leaseKey))!.state, "active");
+
+      const running = (yield* store.readTasks(SCOPE))[0]!;
+      yield* scheduler.fail({
+        scope: SCOPE,
+        taskId: "a",
+        attempt: running.attempt + 5,
+        revision: running.revision,
+        error: "stale",
+      });
+      assert.equal((yield* leases.check(leaseKey))!.state, "active");
+      assert.equal((yield* store.readTasks(SCOPE))[0]!.state, "running");
+
+      yield* scheduler.fail({
+        scope: SCOPE,
+        taskId: "a",
+        attempt: running.attempt,
+        revision: running.revision,
+        error: "boom",
+      });
+      assert.equal((yield* leases.check(leaseKey))!.state, "released");
+    }),
+  ),
+);
+
+it.effect("B9 租约仅在真实 review 转换时释放，重复验收不释放", () =>
+  provideScheduler({ planner: writeTaskBreakdown() })(
+    Effect.gen(function* () {
+      const scheduler = yield* Scheduler.Scheduler;
+      const store = yield* TeamStore.TeamStore;
+      const leases = yield* FileLeaseStore.FileLeaseStore;
+      const leaseKey = { workspace: SCOPE.workspace, room: SCOPE.room, taskId: "a" };
+
+      yield* scheduler.dispatch(makeRequest());
+      const running = (yield* store.readTasks(SCOPE))[0]!;
+      const review = yield* scheduler.complete({
+        scope: SCOPE,
+        taskId: "a",
+        attempt: running.attempt,
+        revision: running.revision,
+        artifact: "x",
+      });
+      assert.equal(review.state, "review");
+
+      yield* scheduler.review({
+        scope: SCOPE,
+        taskId: "a",
+        attempt: running.attempt - 1,
+        revision: review.revision,
+        accepted: false,
+        opinion: "",
+      });
+      assert.equal((yield* leases.check(leaseKey))!.state, "active");
+
+      const accepted = yield* scheduler.review({
+        scope: SCOPE,
+        taskId: "a",
+        attempt: running.attempt,
+        revision: review.revision,
+        accepted: true,
+        opinion: "",
+      });
+      assert.equal(accepted.changed, true);
+      assert.equal((yield* leases.check(leaseKey))!.state, "released");
+
+      const duplicate = yield* scheduler.review({
+        scope: SCOPE,
+        taskId: "a",
+        attempt: running.attempt,
+        revision: accepted.task.revision,
+        accepted: true,
+        opinion: "",
+      });
+      assert.equal(duplicate.changed, false);
+    }),
+  ),
+);
+
+it.effect("B9 两波任务的汇总事件互不冲突", () =>
+  provideStore(
+    Effect.gen(function* () {
+      const store = yield* TeamStore.TeamStore;
+      const sql = yield* SqlClient.SqlClient;
+      yield* store.createTasks(SCOPE, [newTask(), newTask({ id: "b", member: "m2" })]);
+      yield* acceptTask(store, "a");
+      const first = yield* acceptTask(store, "b");
+      assert.equal(first.summary, true);
+
+      yield* store.createTasks(SCOPE, [newTask({ id: "c", member: "m2" })]);
+      const second = yield* acceptTask(store, "c");
+      assert.equal(second.summary, true);
+
+      const summaries = yield* sql<{ readonly id: string }>`
+        SELECT id FROM yc_event WHERE workspace = ${SCOPE.workspace} AND room = ${SCOPE.room} AND id LIKE 'summary:%' ORDER BY id`;
+      assert.deepEqual(
+        summaries.map((r) => r.id),
+        ["summary:b", "summary:c"],
+      );
+    }),
+  ),
+);
+
+it.effect("B9 提供者能力经 SchedulerRuntime 传入且缺省失败关闭", () => {
+  const seen: PolicyStore.ProviderCapability[] = [];
+  const provide = provideScheduler({
+    planner: writeTaskBreakdown(),
+    policyOnEvaluate: (input) => seen.push(input.provider),
+  });
+  return provide(
+    Effect.gen(function* () {
+      const scheduler = yield* Scheduler.Scheduler;
+      yield* scheduler.dispatch(makeRequest());
+      assert.deepEqual(seen, [{ runtimeMode: false, toolAllowlist: false, resourceBounds: false }]);
+    }),
+  );
+});
+
+it.effect("B9 提供者能力配置后传入策略", () => {
+  const seen: PolicyStore.ProviderCapability[] = [];
+  const provide = provideScheduler({
+    planner: writeTaskBreakdown(),
+    policyOnEvaluate: (input) => seen.push(input.provider),
+    runtime: {
+      capability: () => ({ runtimeMode: true, toolAllowlist: true, resourceBounds: true }),
+    },
+  });
+  return provide(
+    Effect.gen(function* () {
+      const scheduler = yield* Scheduler.Scheduler;
+      yield* scheduler.dispatch(makeRequest());
+      assert.deepEqual(seen, [{ runtimeMode: true, toolAllowlist: true, resourceBounds: true }]);
+    }),
+  );
+});
+
+it.effect("B9 提供者能力缺省失败关闭，受限制写入被拒", () =>
+  provideSchedulerRealPolicy({ planner: writeTaskBreakdown() })(
+    Effect.gen(function* () {
+      const policy = yield* PolicyStore.PolicyStore;
+      const scheduler = yield* Scheduler.Scheduler;
+      const store = yield* TeamStore.TeamStore;
+      yield* policy.setPolicy({
+        actor: { kind: "user", auth: "u" },
+        workspace: SCOPE.workspace,
+        mode: "B",
+        level: 1,
+        restrictions: { runtimeMode: null, tools: ["bash"], resourceBounds: null },
+      });
+      const result = yield* scheduler.dispatch(makeRequest());
+      assert.equal(result.kind, "graph");
+      if (result.kind !== "graph") return;
+      assert.equal(result.started.length, 0);
+      assert.deepEqual(result.blocked, [{ id: "a", reason: "denied" }]);
+      assert.equal((yield* store.readTasks(SCOPE))[0]!.state, "queued");
+    }),
+  ),
+);
+
+it.effect("B9 提供者能力配置后受限制写入放行", () =>
+  provideSchedulerRealPolicy({
+    planner: writeTaskBreakdown(),
+    runtime: {
+      capability: () => ({ runtimeMode: true, toolAllowlist: true, resourceBounds: true }),
+    },
+  })(
+    Effect.gen(function* () {
+      const policy = yield* PolicyStore.PolicyStore;
+      const scheduler = yield* Scheduler.Scheduler;
+      yield* policy.setPolicy({
+        actor: { kind: "user", auth: "u" },
+        workspace: SCOPE.workspace,
+        mode: "B",
+        level: 1,
+        restrictions: { runtimeMode: null, tools: ["bash"], resourceBounds: null },
+      });
+      const result = yield* scheduler.dispatch(makeRequest());
+      assert.equal(result.kind, "graph");
+      if (result.kind !== "graph") return;
+      assert.equal(result.started.length, 1);
     }),
   ),
 );

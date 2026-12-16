@@ -63,7 +63,12 @@ export type TaskRecord = NewTask & {
   readonly error: string | null;
 };
 
-export type ReviewResult = { readonly task: TaskRecord; readonly summary: boolean };
+export type ReviewResult = {
+  readonly task: TaskRecord;
+  readonly summary: boolean;
+  /** True only when this call actually accepted or requeued the task (not a stale/no-op review). */
+  readonly changed: boolean;
+};
 
 /** Claims a queued task and reserves its member delivery in one transaction. */
 export type ClaimTaskReserveInput = ReserveDeliveryInput & {
@@ -259,6 +264,9 @@ const TASK_STATES: readonly string[] = [
 const isTaskState = (value: unknown): value is TaskState =>
   typeof value === "string" && TASK_STATES.includes(value);
 
+/** Tasks in these states hold a capacity slot: claimed reserves one, running uses one. */
+const ACTIVE_TASK_STATES: ReadonlySet<TaskState> = new Set(["claimed", "running"]);
+
 const isClaim = (value: unknown): value is Claim =>
   typeof value === "object" &&
   value !== null &&
@@ -408,6 +416,8 @@ export class TeamStore extends Context.Service<
     ) => Effect.Effect<readonly TaskRecord[], TeamStoreError>;
     /** Reads every B9 task in the room, deterministic id order, never B7 `lease:` rows. */
     readonly readTasks: (scope: TeamScope) => Effect.Effect<readonly TaskRecord[], TeamStoreError>;
+    /** Counts capacity-consuming tasks (claimed|running) across the whole workspace, every room. */
+    readonly activeTaskCount: (workspace: string) => Effect.Effect<number, TeamStoreError>;
     /** Conditional queued -> claimed; null when the task was already claimed or moved on. */
     readonly claimTask: (
       scope: TeamScope,
@@ -860,6 +870,16 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const activeTaskCount = Effect.fn("TeamStore.activeTaskCount")(function* (workspace: string) {
+    const rows = yield* sql<{ readonly body: string }>`
+      SELECT body FROM yc_task
+      WHERE workspace = ${workspace} AND id LIKE ${TASK_PREFIX + "%"}`;
+    return rows.filter((row) => {
+      const body = decodeTaskBody(row.body);
+      return body !== null && ACTIVE_TASK_STATES.has(body.state);
+    }).length;
+  });
+
   const createTasks = Effect.fn("TeamStore.createTasks")(function* (
     scope: TeamScope,
     tasks: readonly NewTask[],
@@ -1095,7 +1115,7 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         const task = yield* loadTask(scope, id);
         // A late event from an older attempt never rewrites the newer attempt.
-        if (task.attempt !== attempt) return { task, summary: false };
+        if (task.attempt !== attempt) return { task, summary: false, changed: false };
         if (task.revision !== revision) {
           return yield* new TeamStoreTaskRevisionConflictError({
             workspace: scope.workspace,
@@ -1106,7 +1126,9 @@ const make = Effect.gen(function* () {
           });
         }
         // Duplicate review (already accepted, or already rejected back to queued) is a no-op.
-        if (task.state === "accepted" || task.state === "queued") return { task, summary: false };
+        if (task.state === "accepted" || task.state === "queued") {
+          return { task, summary: false, changed: false };
+        }
         if (task.state !== "review") {
           return yield* new TeamStoreTaskStateError({
             workspace: scope.workspace,
@@ -1130,14 +1152,16 @@ const make = Effect.gen(function* () {
           });
         }
         const result = { ...next, revision: updated[0]!.revision };
-        if (!accepted) return { task: result, summary: false };
+        if (!accepted) return { task: result, summary: false, changed: true };
         // Acceptance releases dependents and, once every task is accepted, emits one summary.
+        // The id is namespaced by the last-accepted task so a new wave never collides with a
+        // previous wave's `summary` event (accepted is terminal, so `id` is unique per wave).
         const all = yield* readTasks(scope);
         const summary = all.every((t) => t.state === "accepted");
         if (summary) {
-          yield* postEvent(scope, "summary", encodeSummary(all.map((t) => t.id)));
+          yield* postEvent(scope, `summary:${id}`, encodeSummary(all.map((t) => t.id)));
         }
-        return { task: result, summary };
+        return { task: result, summary, changed: true };
       }),
     );
   });
@@ -1195,6 +1219,7 @@ const make = Effect.gen(function* () {
     recover,
     createTasks,
     readTasks,
+    activeTaskCount,
     claimTask,
     startTask,
     finishTask,

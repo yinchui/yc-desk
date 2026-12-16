@@ -52,6 +52,26 @@ export function directDeliveryTarget(
   return members.length === 1 ? members[0]! : null;
 }
 
+/** plan-shared runBatch shape: parallel `send` over the first `slots` jobs, failures isolated. */
+const runBatch = <A, B, E>(
+  jobs: readonly A[],
+  send: (job: A) => Effect.Effect<B, E>,
+  slots: number,
+) =>
+  Effect.forEach(jobs.slice(0, Math.max(0, slots)), (job) => Effect.result(send(job)), {
+    concurrency: Math.max(1, slots),
+  });
+
+/** Bounds the direct-delivery id to a short deterministic digest, never the raw text. */
+const hashDirect = (text: string): string => {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16);
+};
+
 export type PlannerBreakdown = { readonly tasks: readonly TeamStore.NewTask[] };
 
 export class Planner extends Context.Service<
@@ -96,6 +116,7 @@ export function validateBreakdown(
   tasks: readonly TeamStore.NewTask[],
   members: readonly string[],
 ): string | null {
+  if (tasks.length === 0) return "empty";
   if (new Set(tasks.map((t) => t.id)).size !== tasks.length) return "duplicate";
   try {
     validateGraph(tasks);
@@ -115,6 +136,10 @@ export class SchedulerRuntime extends Context.Service<
     readonly wholeMachineSlots: () => Effect.Effect<number>;
     readonly perInstanceSlots: (instance: string) => Effect.Effect<number>;
     readonly isolationEnforced: () => Effect.Effect<boolean>;
+    /** Provider enforcement capability for policy checks; fail closed (all false) when unknown. */
+    readonly providerCapability: (
+      instance: string,
+    ) => Effect.Effect<PolicyStore.ProviderCapability>;
   }
 >()("t3/team/Scheduler/SchedulerRuntime") {}
 
@@ -127,6 +152,15 @@ const runtimeDefault = {
   }),
   isolationEnforced: Effect.fn("SchedulerRuntime.isolationEnforced")(function* () {
     return yield* Effect.succeed(true);
+  }),
+  providerCapability: Effect.fn("SchedulerRuntime.providerCapability")(function* (
+    _instance: string,
+  ) {
+    return yield* Effect.succeed({
+      runtimeMode: false,
+      toolAllowlist: false,
+      resourceBounds: false,
+    });
   }),
 };
 export const defaultRuntime = Layer.succeed(SchedulerRuntime, runtimeDefault);
@@ -148,9 +182,12 @@ export type DispatchRequest = {
 
 export type StartedTask = { readonly task: TeamStore.TaskRecord; readonly writeMode: WriteMode };
 
+export type BlockedTask = { readonly id: string; readonly reason: string };
+
 export type GraphResult = {
   readonly started: readonly StartedTask[];
   readonly queued: readonly string[];
+  readonly blocked: readonly BlockedTask[];
 };
 
 export type DispatchResult =
@@ -281,6 +318,7 @@ const make = Effect.gen(function* () {
   ) {
     const member = memberOf(request, task.member);
     const now = yield* Clock.currentTimeMillis;
+    const provider = yield* runtime.providerCapability(member?.instance ?? "");
     return yield* policy.evaluate({
       workspace: request.scope.workspace,
       room: request.scope.room,
@@ -292,7 +330,7 @@ const make = Effect.gen(function* () {
       attempt: task.attempt,
       actionDigest: `${task.id}:${task.attempt}`,
       planVersion: 1,
-      provider: { runtimeMode: true, toolAllowlist: true, resourceBounds: true },
+      provider,
       now,
       executing: false,
     });
@@ -317,11 +355,15 @@ const make = Effect.gen(function* () {
   ) {
     const wholeMachine = yield* runtime.wholeMachineSlots();
     const isolation = yield* runtime.isolationEnforced();
+    // Remaining capacity: the machine total minus tasks already holding a slot (workspace-wide).
+    const active = yield* store.activeTaskCount(request.scope.workspace);
+    const remaining = Math.max(0, wholeMachine - active);
     const jobs = tasks.map((t) => ({ id: t.id, member: t.member, deps: t.deps, state: t.state }));
-    const readyIds = ready(jobs, wholeMachine);
+    const readyIds = ready(jobs, remaining);
 
     const claimed: StartedTask[] = [];
     const queued: string[] = [];
+    const blocked: BlockedTask[] = [];
     const instanceCount = new Map<string, number>();
 
     for (const id of readyIds) {
@@ -335,7 +377,16 @@ const make = Effect.gen(function* () {
       const evaluation = yield* evaluatePolicy(request, task);
       // ask/deny stop the claim; the task stays queued until approval or a policy change.
       if (evaluation.verdict !== "run") {
-        queued.push(id);
+        blocked.push({
+          id,
+          reason: evaluation.verdict === "deny" ? "denied" : "awaiting-approval",
+        });
+        continue;
+      }
+      // B7 isolation ruling: a writing task without an isolated target never touches the shared tree.
+      const writeMode = chooseWriteMode(isolation, task.files);
+      if (writeMode !== "direct" && request.worktreePath === null) {
+        blocked.push({ id, reason: "awaiting-isolation" });
         continue;
       }
       const leaseState = yield* leases.acquire(
@@ -352,16 +403,12 @@ const make = Effect.gen(function* () {
         continue;
       }
       instanceCount.set(member.instance, (instanceCount.get(member.instance) ?? 0) + 1);
-      claimed.push({ task: result.task, writeMode: chooseWriteMode(isolation, task.files) });
+      claimed.push({ task: result.task, writeMode });
     }
 
     const started: StartedTask[] = [];
     if (claimed.length > 0) {
-      const exits = yield* Effect.forEach(
-        claimed,
-        (entry) => Effect.result(startOne(request, entry)),
-        { concurrency: Math.max(1, claimed.length) },
-      );
+      const exits = yield* runBatch(claimed, (entry) => startOne(request, entry), wholeMachine);
       for (const exit of exits)
         if (Result.isSuccess(exit) && exit.success !== null) started.push(exit.success);
     }
@@ -369,7 +416,10 @@ const make = Effect.gen(function* () {
     const after = yield* store.readTasks(request.scope);
     return {
       started,
-      queued: [...queued, ...after.filter((t) => t.state === "queued").map((t) => t.id)],
+      queued: [
+        ...new Set([...queued, ...after.filter((t) => t.state === "queued").map((t) => t.id)]),
+      ],
+      blocked,
     };
   });
 
@@ -381,10 +431,12 @@ const make = Effect.gen(function* () {
   const dispatch = Effect.fn("Scheduler.dispatch")(function* (request: DispatchRequest) {
     const memberIds = request.members.map((member) => member.id);
     if (isSimple(request.text)) {
+      // The direct path is read-only (no file claims, no writes), so it bypasses policy and file
+      // leases by construction; the delivery itself still goes through B8 ownership checks.
       const target = directDeliveryTarget(memberIds, request.leader);
       if (target === null) return { kind: "direct" as const, delivered: false };
       const direct: TeamStore.TaskRecord = {
-        id: `direct:${encodeURIComponent(request.text)}`,
+        id: `direct:${hashDirect(request.text)}`,
         title: request.text,
         member: target,
         deps: [],
@@ -433,10 +485,13 @@ const make = Effect.gen(function* () {
       input.revision,
       input.error,
     );
-    yield* leases.release(
-      { workspace: input.scope.workspace, room: input.scope.room, taskId: input.taskId },
-      { terminal: true },
-    );
+    // Only a real transition to `failed` releases the lease; a stale-attempt no-op keeps it.
+    if (failed.state === "failed") {
+      yield* leases.release(
+        { workspace: input.scope.workspace, room: input.scope.room, taskId: input.taskId },
+        { terminal: true },
+      );
+    }
     return failed;
   });
 
@@ -449,10 +504,13 @@ const make = Effect.gen(function* () {
       input.accepted,
       input.opinion,
     );
-    yield* leases.release(
-      { workspace: input.scope.workspace, room: input.scope.room, taskId: input.taskId },
-      { terminal: true },
-    );
+    // Only an actual accept/requeue releases the lease; duplicate/stale reviews keep it.
+    if (result.changed) {
+      yield* leases.release(
+        { workspace: input.scope.workspace, room: input.scope.room, taskId: input.taskId },
+        { terminal: true },
+      );
+    }
     return result;
   });
 
