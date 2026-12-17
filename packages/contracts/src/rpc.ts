@@ -63,6 +63,7 @@ import {
 } from "./baseSchemas.ts";
 import { SecretSourceCheckResult } from "./settingsSecretValue.ts";
 import { SecretReference } from "./secretReference.ts";
+import { DeskCommand, DeskCursor, DeskError, DeskEvent, DeskReceipt } from "./DeskWire.ts";
 import {
   ProviderAuthCancelInput,
   ProviderAuthCompleteInput,
@@ -787,6 +788,9 @@ export const WS_METHODS = {
   subscribeServerLifecycle: "subscribeServerLifecycle",
   subscribeAuthAccess: "subscribeAuthAccess",
   subscribeResourceTelemetry: "subscribeResourceTelemetry",
+
+  deskCommand: "desk.command",
+  deskSubscribe: "desk.subscribe",
 } as const;
 
 const WsServerUpsertKeybindingRpc = Rpc.make(WS_METHODS.serverUpsertKeybinding, {
@@ -2690,6 +2694,19 @@ const WsSubscribeResourceTelemetryRpc = Rpc.make(WS_METHODS.subscribeResourceTel
   stream: true,
 });
 
+export const WsDeskCommandRpc = Rpc.make(WS_METHODS.deskCommand, {
+  payload: DeskCommand,
+  success: DeskReceipt,
+  error: Schema.Union([DeskError, EnvironmentAuthorizationError]),
+});
+
+export const WsDeskSubscribeRpc = Rpc.make(WS_METHODS.deskSubscribe, {
+  payload: DeskCursor,
+  success: DeskEvent,
+  stream: true,
+  error: Schema.Union([DeskError, EnvironmentAuthorizationError]),
+});
+
 export class RpcScopeAuthorization extends RpcMiddleware.Service<RpcScopeAuthorization>()(
   "t3/contracts/RpcScopeAuthorization",
   { error: EnvironmentAuthorizationError },
@@ -2947,6 +2964,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsSubscribeServerLifecycleRpc,
   WsSubscribeAuthAccessRpc,
   WsSubscribeResourceTelemetryRpc,
+  WsDeskCommandRpc,
+  WsDeskSubscribeRpc,
   WsOrchestrationV2DispatchCommandRpc,
   WsOrchestrationV2GetWorkflowScriptRpc,
   WsOrchestrationV2GetNativeChildWorkRpc,

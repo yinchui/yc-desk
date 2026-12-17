@@ -2681,5 +2681,21 @@ export function createServerEnvironmentAtoms<R, E>(
         key: ({ environmentId }) => environmentId,
       },
     }),
+    // Team room events: the family key carries environmentId + projectId + room, so
+    // switching a room cancels the previous subscription.
+    deskEvents: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+      label: "environment-data:desk:events",
+      tag: WS_METHODS.deskSubscribe,
+    }),
+    // One desk command per request at a time; a retry reuses the same lane.
+    deskCommand: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:desk:command",
+      tag: WS_METHODS.deskCommand,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.projectId, input.room, input.requestId]),
+      },
+    }),
   };
 }

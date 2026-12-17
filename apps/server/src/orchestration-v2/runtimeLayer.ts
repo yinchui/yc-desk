@@ -2,6 +2,7 @@ import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
@@ -66,6 +67,15 @@ import * as ThreadIssueService from "./ThreadIssueService.ts";
 import * as ThreadImportService from "./ThreadImportService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
+import * as TeamFileLeaseStore from "../team/FileLeaseStore.ts";
+import * as TeamPolicyStore from "../team/PolicyStore.ts";
+import * as TeamRecovery from "../team/Recovery.ts";
+import * as TeamRelay from "../team/TeamRelay.ts";
+import * as TeamRouterSession from "../team/RouterSession.ts";
+import * as TeamScheduler from "../team/Scheduler.ts";
+import * as TeamService from "../team/TeamService.ts";
+import * as TeamStore from "../team/TeamStore.ts";
+import * as TeamThreadBridge from "../team/ThreadBridge.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
@@ -274,6 +284,76 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImp
     ),
   ),
 );
+
+// C12: one team graph per runtime. Scheduler capabilities fail closed: no local CLI
+// driver is assumed to enforce file isolation or provider policy, so a writing task
+// awaits an isolated worktree instead of ever touching the shared tree directly
+// (physical isolation/worktree provisioning itself is deferred to C13+).
+const layerSchedulerRuntimeFailClosed = Layer.succeed(TeamScheduler.SchedulerRuntime, {
+  wholeMachineSlots: Effect.fn("SchedulerRuntime.wholeMachineSlots")(function* () {
+    return yield* Effect.succeed(1);
+  }),
+  perInstanceSlots: Effect.fn("SchedulerRuntime.perInstanceSlots")(function* (_instance: string) {
+    return yield* Effect.succeed(1);
+  }),
+  isolationEnforced: Effect.fn("SchedulerRuntime.isolationEnforced")(function* () {
+    return yield* Effect.succeed(false);
+  }),
+  providerCapability: Effect.fn("SchedulerRuntime.providerCapability")(function* (
+    _instance: string,
+  ) {
+    return yield* Effect.succeed({
+      runtimeMode: false,
+      toolAllowlist: false,
+      resourceBounds: false,
+    });
+  }),
+});
+
+const layerTeamStoreProvided = Layer.mergeAll(
+  TeamStore.layer,
+  TeamFileLeaseStore.layer,
+  TeamPolicyStore.layer,
+);
+
+const layerTeamThreadBridgeProvided = TeamThreadBridge.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(layerTeamStoreProvided, layerThreadManagementProvided, ProjectStore.layer),
+  ),
+);
+
+export const layerTeam = TeamService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      layerTeamStoreProvided,
+      layerTeamThreadBridgeProvided,
+      TeamRouterSession.layer.pipe(Layer.provide(layerThreadManagementProvided)),
+      TeamScheduler.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            layerTeamStoreProvided,
+            layerTeamThreadBridgeProvided,
+            TeamScheduler.plannerUnavailable,
+            layerSchedulerRuntimeFailClosed,
+          ),
+        ),
+      ),
+      TeamRecovery.layer.pipe(
+        Layer.provide(Layer.mergeAll(layerTeamStoreProvided, layerTeamThreadBridgeProvided)),
+      ),
+      TeamRelay.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            layerTeamStoreProvided,
+            layerTeamThreadBridgeProvided,
+            TeamRelay.defaultConfigLayer,
+          ),
+        ),
+      ),
+    ),
+  ),
+);
+
 export const layerProjectSetupScriptRunner = ProjectSetupScriptRunner.layer.pipe(
   Layer.provide(layerProjectService),
   // Whether a thread came from a linked environment, which skips setup.
@@ -427,6 +507,9 @@ export const layerScheduledTask = layerScheduledTaskProvided.pipe(Layer.provide(
 export const layerProduction = Layer.mergeAll(
   WorktreeBranchSync.layer.pipe(Layer.provide(layerThreadManagementProvided)),
   layerCore,
+  // The team graph consumes the core services, so it joins provided instead of
+  // creating dependencies between layers of the same Layer.mergeAll call.
+  layerTeam.pipe(Layer.provide(layerCore)),
   layerManagedProjectFoldersProvided,
   layerThreadLaunchProvided,
   layerThreadImportProvided,
