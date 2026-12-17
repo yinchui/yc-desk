@@ -8280,6 +8280,48 @@ it.effect("C12 两成员同实例并行启动", () =>
   }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
 );
 
+it.effect("C16 两成员同实例并行启动的投递事件各恰好一次", () =>
+  Effect.gen(function* () {
+    const state = makeDeskFakeState();
+    const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    const sql = yield* SqlClient.SqlClient;
+    const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
+    yield* seedDeskWorkspace(workspaceA, "team", ["m1", "m2"]);
+    yield* sql`INSERT INTO yc_task (workspace, room, id, revision, body)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'task:p1', 0, ${deskTaskJson("P1", "m1", "queued")})`;
+    yield* sql`INSERT INTO yc_task (workspace, room, id, revision, body)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'task:p2', 0, ${deskTaskJson("P2", "m2", "queued")})`;
+
+    // Subscribe before the drain so both delivery events arrive on the live stream.
+    const projected = yield* client[WS_METHODS.deskSubscribe]({
+      projectId: "desk-project",
+      room: DESK_ROOM,
+      after: 0,
+    }).pipe(Stream.take(2), Stream.runCollect, Effect.forkScoped);
+
+    // The policy write re-adjudicates the queue; the drain starts both same-instance
+    // members in parallel, and each task's delivery event reaches the subscriber once.
+    yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({ requestId: "policy-1", action: "policy", body: { mode: "B" } }),
+    );
+    const events = yield* Fiber.join(projected);
+    assert.deepEqual(events.map((event) => event.id).sort(), ["task:p1", "task:p2"]);
+    for (const event of events) {
+      assert.strictEqual(event.kind, "delivery");
+      assert.strictEqual(event.projectId, "desk-project");
+      assert.strictEqual(event.room, DESK_ROOM);
+    }
+    const rows = yield* sql<{ readonly id: string; readonly body: string }>`
+      SELECT id, body FROM yc_task WHERE workspace = ${workspaceA} AND room = ${DESK_ROOM} AND id LIKE 'task:%'`;
+    const running = rows
+      .filter((row) => (JSON.parse(row.body) as { readonly state: string }).state === "running")
+      .map((row) => row.id)
+      .sort();
+    assert.deepEqual(running, ["task:p1", "task:p2"]);
+    assert.strictEqual(state.sendCalls, 2);
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
 it.effect("C12 各动作经 RPC 可达且暂停事件可见", () =>
   Effect.gen(function* () {
     const calls: Array<string> = [];

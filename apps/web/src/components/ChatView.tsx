@@ -90,8 +90,7 @@ import { MissingWorkspaceWarning } from "./chat/ThreadWorkspaceDialog";
 import { ChatBannerLane } from "./chat/ChatBannerLane";
 import * as Cause from "effect/Cause";
 import { mergeTaskSnapshots } from "./team/Board";
-import TeamSetup from "./team/TeamSetup";
-import TeamShell from "./team/TeamShell";
+import TeamWorkspace from "./team/TeamWorkspace";
 import {
   DESK_DEFAULT_ROOM,
   deskSendContextHasNonTextContent,
@@ -4351,67 +4350,42 @@ export default function ChatView(props: ChatViewProps) {
       return null;
     }
     const workspaceKey = teamWorkspaceKey(environmentId, activeProject.id);
-    const record = teamWorkspace;
     const projectId = activeProject.id;
-    const projectTitle = activeProject.title;
-    if (record.setupOpen) {
-      return (
-        <TeamSetup
-          environmentId={environmentId}
-          projectId={projectId}
-          projectTitle={projectTitle}
-          room={DESK_DEFAULT_ROOM}
-          pendingPrompt={record.pending?.prompt ?? null}
-          pendingHasNonTextContent={record.pending?.hasNonTextContent === true}
-          pendingParkState={record.pending?.parkState ?? null}
-          pendingParkError={record.pending?.parkError ?? null}
-          onRetryPark={retryPark}
-          candidates={deskCandidates}
-          loading={serverConfig === null}
-          choose={deskChoose}
-          saveDraft={deskSaveDraft}
-          onConfirmed={handleTeamConfirmed}
-          onSkipped={handleTeamSkipped}
-          onCancel={() => {
-            const pending = useTeamWorkspaceStore.getState().workspaces[workspaceKey]?.pending;
-            useTeamWorkspaceStore.getState().closeSetup(workspaceKey);
-            // Cancel keeps the input intact: restore the parked prompt into the composer
-            // (attachments and context chips were never cleared) when the draft is empty.
-            if (
-              pending !== null &&
-              pending !== undefined &&
-              (useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.prompt ??
-                "") === ""
-            ) {
-              setComposerDraftPrompt(composerDraftTarget, pending.prompt);
-            }
-          }}
-        />
-      );
-    }
-    if (record.mode === "team" && record.roster !== null) {
-      return (
-        <TeamShell
-          environmentId={environmentId}
-          projectId={projectId}
-          projectTitle={projectTitle}
-          room={DESK_DEFAULT_ROOM}
-          roster={record.roster}
-          candidates={deskCandidates}
-          deskEventsAtom={serverEnvironment.deskEvents}
-          tasks={record.tasks}
-          policy={record.policy}
-          paused={record.paused}
-          deliveryPending={record.deliveryPending}
-          deliveryError={record.deliveryError}
-          onRetryDelivery={retryDelivery}
-          deskRun={deskRun}
-          onReconfigure={() => useTeamWorkspaceStore.getState().openSetup(workspaceKey)}
-          onRefreshTasks={() => setDeskSetupRefreshKey((key) => key + 1)}
-        />
-      );
-    }
-    return null;
+    return (
+      <TeamWorkspace
+        environmentId={environmentId}
+        projectId={projectId}
+        projectTitle={activeProject.title}
+        room={DESK_DEFAULT_ROOM}
+        record={teamWorkspace}
+        candidates={deskCandidates}
+        deskEventsAtom={serverEnvironment.deskEvents}
+        loading={serverConfig === null}
+        deskRun={deskRun}
+        deskChoose={deskChoose}
+        deskSaveDraft={deskSaveDraft}
+        onTeamConfirmed={handleTeamConfirmed}
+        onTeamSkipped={handleTeamSkipped}
+        onRetryPark={retryPark}
+        onCancelSetup={() => {
+          const pending = useTeamWorkspaceStore.getState().workspaces[workspaceKey]?.pending;
+          useTeamWorkspaceStore.getState().closeSetup(workspaceKey);
+          // Cancel keeps the input intact: restore the parked prompt into the composer
+          // (attachments and context chips were never cleared) when the draft is empty.
+          if (
+            pending !== null &&
+            pending !== undefined &&
+            (useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.prompt ??
+              "") === ""
+          ) {
+            setComposerDraftPrompt(composerDraftTarget, pending.prompt);
+          }
+        }}
+        onRetryDelivery={retryDelivery}
+        onReconfigure={() => useTeamWorkspaceStore.getState().openSetup(workspaceKey)}
+        onRefreshTasks={() => setDeskSetupRefreshKey((key) => key + 1)}
+      />
+    );
   })();
 
   const content = (

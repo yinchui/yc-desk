@@ -28,6 +28,7 @@ import { buildAskAboutPullRequestHandoff } from "~/components/pullRequest/pullRe
 import { writeHandoffToComposer } from "~/components/pullRequest/usePullRequestActions";
 import { openThreadPopout, threadPopoutWindow } from "~/threadPopoutStore";
 import { __resetTeamWorkspacesForTests } from "~/components/team/SetupView";
+import { TeamShell } from "~/components/team/TeamShell";
 import {
   ENVIRONMENT_ID,
   PROJECT_ID,
@@ -2196,4 +2197,72 @@ it("C15 停止与暂停/恢复成功后重读快照保持看板新鲜", async ()
   // One snapshot re-read per successful mutating command (stop, pause, resume) — and no more.
   await vi.waitFor(() => expect(setupReads).toBe(3));
   expect(setupReads).toBe(3);
+});
+
+// ── C16: the presentational TeamShell boundary ──────────────────────────────────
+
+it("keeps an unconfigured workspace behind setup", async () => {
+  await using _app = await render(
+    <TeamShell
+      mode="setup"
+      tab="conversation"
+      setup={<button>组队</button>}
+      solo={<button>发送</button>}
+      conversation={null}
+      board={null}
+      sidebar={null}
+      labels={{ conversation: "对话", board: "看板" }}
+      select={() => {}}
+    />,
+  );
+  await expect.element(page.getByRole("button", { name: "组队" })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "发送" })).not.toBeInTheDocument();
+});
+
+it("renders the solo node without any team chrome", async () => {
+  await using _app = await render(
+    <TeamShell
+      mode="solo"
+      tab="conversation"
+      setup={null}
+      solo={<button>single player</button>}
+      conversation={null}
+      board={null}
+      sidebar={null}
+      labels={{ conversation: "Conversation", board: "Board" }}
+      select={() => {}}
+    />,
+  );
+  await expect.element(page.getByRole("button", { name: "single player" })).toBeVisible();
+  await expect.element(page.getByRole("tab", { name: "Conversation" })).not.toBeInTheDocument();
+});
+
+it("moves the member panel into a closable drawer on narrow screens with focus return", async () => {
+  const originalViewport = { width: window.innerWidth, height: window.innerHeight };
+  await using _viewport = {
+    [Symbol.asyncDispose]: () => page.viewport(originalViewport.width, originalViewport.height),
+  };
+  await using _app = await render(
+    <TeamShell
+      mode="team"
+      tab="conversation"
+      setup={null}
+      solo={null}
+      conversation={<p>timeline area</p>}
+      board={null}
+      sidebar={<button>project entry</button>}
+      labels={{ conversation: "Conversation", board: "Board" }}
+      select={() => {}}
+    />,
+  );
+  // Narrow viewport: the lg breakpoint (1024px) no longer applies.
+  await page.viewport(900, 800);
+  // The sidebar lives inside an accessible drawer; the project entry never disappears.
+  const drawer = page.getByRole("dialog", { name: "Team panel" });
+  await expect.element(drawer).toBeVisible();
+  await expect.element(drawer.getByRole("button", { name: "project entry" })).toBeVisible();
+  // Closing returns focus to the header toggle that opens it again.
+  await drawer.getByRole("button", { name: "Close team panel" }).click();
+  await expect.element(page.getByRole("dialog", { name: "Team panel" })).not.toBeInTheDocument();
+  await expect.element(page.getByRole("button", { name: "Show team panel" })).toHaveFocus();
 });
