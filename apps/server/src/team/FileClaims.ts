@@ -20,7 +20,7 @@ export function conflict(a: Claim, b: Claim): boolean {
 }
 
 /** True when `claim` conflicts with any claim in `others`. */
-export function conflictsAny(claim: Claim, others: readonly Claim[]): boolean {
+function conflictsAny(claim: Claim, others: readonly Claim[]): boolean {
   return others.some((other) => conflict(claim, other));
 }
 

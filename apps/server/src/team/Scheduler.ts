@@ -164,7 +164,7 @@ const runtimeDefault = {
     });
   }),
 };
-export const defaultRuntime = Layer.succeed(SchedulerRuntime, runtimeDefault);
+const defaultRuntime = Layer.succeed(SchedulerRuntime, runtimeDefault);
 
 export type DispatchRequest = {
   readonly scope: TeamStore.TeamScope;
@@ -285,7 +285,7 @@ export class DeskIsolationProvisioner extends Context.Service<
 >()("t3/team/Scheduler/DeskIsolationProvisioner") {}
 
 /** Fail closed: without a provisioner, a writing task stays awaiting-isolation. */
-export const isolationProvisionerUnavailable = Layer.succeed(DeskIsolationProvisioner, {
+const isolationProvisionerUnavailable = Layer.succeed(DeskIsolationProvisioner, {
   provision: Effect.fn("DeskIsolationProvisioner.unavailable")(function* () {
     return yield* Effect.succeed(null);
   }),

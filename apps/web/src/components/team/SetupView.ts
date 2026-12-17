@@ -44,7 +44,7 @@ export function useDeskContainer(): boolean {
 // Local provider candidates (mirrors apps/server/src/team/LocalProvider.ts)
 
 /** Drivers that run a local CLI on this machine; remote/proxy/mock drivers never admit a member. */
-export const DESK_LOCAL_CLI_DRIVERS: ReadonlySet<string> = new Set([
+const DESK_LOCAL_CLI_DRIVERS: ReadonlySet<string> = new Set([
   "antigravity",
   "claudeAgent",
   "codex",

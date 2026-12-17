@@ -329,7 +329,7 @@ export function threadManagementFailure(error: unknown): OrchestratorMcpFailure 
   }
 }
 
-export function teamRelayFailure(error: TeamRelay.TeamRelayError): OrchestratorMcpFailure {
+function teamRelayFailure(error: TeamRelay.TeamRelayError): OrchestratorMcpFailure {
   switch (error._tag) {
     case "TeamRelayCallerNotMemberError":
     case "TeamRelayTargetNotMemberError":

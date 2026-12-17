@@ -39,10 +39,8 @@ import {
 import * as TeamStore from "./TeamStore.ts";
 
 /** The queue entry point: a delivery always joins the member's queue, never steers a running turn. */
-export const sendQueued = (
-  tm: ThreadManagementService["Service"],
-  input: ThreadManagementSendInput,
-) => tm.sendToThread({ ...input, mode: "queue" });
+const sendQueued = (tm: ThreadManagementService["Service"], input: ThreadManagementSendInput) =>
+  tm.sendToThread({ ...input, mode: "queue" });
 
 /** The interrupt command id, namespaced per task attempt so a duplicate stop replays the same id. */
 export const interruptCommandId = (

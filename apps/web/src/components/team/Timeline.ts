@@ -18,7 +18,7 @@ export function mergeEvents<T extends { seq: number; id: string }>(
  * Memory bound for the accumulated event log. The replay cursor is the seq high water, not
  * the retained array, so dropping the oldest rows never triggers a refetch loop.
  */
-export const MAX_TEAM_EVENTS = 1000;
+const MAX_TEAM_EVENTS = 1000;
 
 // ── Timeline projection ────────────────────────────────────────────────────────────────
 
@@ -26,12 +26,7 @@ export const MAX_TEAM_EVENTS = 1000;
 export type DeskRowSender = "you" | { readonly memberId: string };
 
 /** Handoff kinds wake the target member; `progress` is display-only. */
-export const DESK_HANDOFF_KINDS: ReadonlySet<string> = new Set([
-  "mention",
-  "ready",
-  "review",
-  "progress",
-]);
+const DESK_HANDOFF_KINDS: ReadonlySet<string> = new Set(["mention", "ready", "review", "progress"]);
 
 export type DeskMessageRow = {
   readonly kind: "message";

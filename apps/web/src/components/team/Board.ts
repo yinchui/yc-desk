@@ -110,7 +110,7 @@ export function canAssignToMember(
  * DeskError codes that mean the client's task view is out of date: re-read the setup
  * snapshot instead of guessing (never bump a revision after one of these failures).
  */
-export const DESK_REFRESH_CODES: ReadonlySet<string> = new Set([
+const DESK_REFRESH_CODES: ReadonlySet<string> = new Set([
   "revision",
   "conflict",
   "stale",

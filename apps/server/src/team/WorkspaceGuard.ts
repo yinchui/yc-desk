@@ -129,7 +129,7 @@ const WINDOWS_DEVICE_NAMES = new Set([
 ]);
 
 /** A device name in any segment, a `\\.\` namespace, or a bare device path. */
-export function isDevicePath(value: string): boolean {
+function isDevicePath(value: string): boolean {
   const normalized = value.replaceAll("/", "\\");
   if (normalized.startsWith("\\\\.\\")) return true;
   for (const segment of normalized.split("\\")) {
@@ -140,7 +140,7 @@ export function isDevicePath(value: string): boolean {
 }
 
 /** A colon is only ever the drive separator at index 1; any other colon is a stream. */
-export function hasAlternateDataStream(value: string): boolean {
+function hasAlternateDataStream(value: string): boolean {
   const normalized = value.replaceAll("/", "\\");
   const first = normalized.indexOf(":");
   return first !== -1 && (first !== 1 || normalized.indexOf(":", 2) !== -1);

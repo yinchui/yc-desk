@@ -81,7 +81,7 @@ export class TeamService extends Context.Service<
 >()("t3/team/TeamService") {}
 
 /** A scope-bound facade: `desk.command(input)` / `desk.subscribe(input)` for one session. */
-export const bindSession = (
+const bindSession = (
   service: TeamService["Service"],
   context: DeskSessionContext,
 ): {
@@ -956,10 +956,10 @@ const make = Effect.gen(function* () {
           );
         }
         const now = yield* Clock.currentTimeMillis;
-        if (body.expiresAt <= now) {
+        if (body.expiresAt <= now || body.expiresAt > expected.expiresAt) {
           return yield* deskFailure(
             "stale",
-            `Task ${body.taskId} approval window expired; re-read the snapshot.`,
+            `Task ${body.taskId} approval window expired or exceeds the server window; re-read the snapshot.`,
           );
         }
         yield* policy.approve({

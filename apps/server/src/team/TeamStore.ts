@@ -36,7 +36,7 @@ export type Attempt = TeamScope & {
 export type Ticket = Attempt & { readonly input: ThreadManagementSendInput };
 
 /** B9 task rows share `yc_task` with B7 leases under a distinct id prefix, so neither clobbers the other. */
-export const TASK_PREFIX = "task:";
+const TASK_PREFIX = "task:";
 
 export type TaskState =
   | "queued"
