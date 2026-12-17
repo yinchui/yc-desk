@@ -94,6 +94,46 @@ it.effect("C12 动作 body 必须按动作 schema 解码", () =>
     );
     assert.strictEqual(
       (yield* Effect.exit(
+        decodeDeskActionBody("post", {
+          text: "t",
+          to: [],
+          auto: false,
+          tasks: [
+            {
+              id: "w1",
+              title: "W",
+              member: "m",
+              deps: [],
+              reviewer: null,
+              files: [{ path: "a.ts", write: true }],
+            },
+          ],
+        }),
+      ))._tag,
+      "Success",
+    );
+    assert.strictEqual(
+      (yield* Effect.exit(
+        decodeDeskActionBody("post", {
+          text: "t",
+          to: [],
+          auto: false,
+          tasks: [
+            {
+              id: "w1",
+              title: "W",
+              member: "m",
+              deps: [],
+              reviewer: null,
+              files: [{ path: "a.ts" }],
+            },
+          ],
+        }),
+      ))._tag,
+      "Failure",
+    );
+    assert.strictEqual(
+      (yield* Effect.exit(
         decodeDeskActionBody("assign", {
           taskId: "t",
           memberId: "m",

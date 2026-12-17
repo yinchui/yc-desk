@@ -10,6 +10,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
@@ -178,9 +179,17 @@ export type DispatchRequest = {
   readonly toolOverrides?: ThreadToolOverrides;
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
+  /** A client-edited manual breakdown; the planner is skipped when one is provided. */
+  readonly plannedTasks?: readonly TeamStore.NewTask[];
 };
 
 export type StartedTask = { readonly task: TeamStore.TaskRecord; readonly writeMode: WriteMode };
+
+/** A claimed task plus the isolation checkout its delivery must use. */
+type ClaimedTask = StartedTask & {
+  readonly branch: string | null;
+  readonly worktreePath: string | null;
+};
 
 export type BlockedTask = { readonly id: string; readonly reason: string };
 
@@ -253,6 +262,31 @@ export class Scheduler extends Context.Service<
   }
 >()("t3/team/Scheduler") {}
 
+/** One provisioned isolated checkout for a writing task, from the committed HEAD only. */
+export type IsolationProvision = {
+  readonly branch: string;
+  readonly worktreePath: string;
+};
+
+export class DeskIsolationProvisioner extends Context.Service<
+  DeskIsolationProvisioner,
+  {
+    readonly provision: (input: {
+      readonly projectId: ProjectId;
+      readonly taskId: string;
+      readonly member: string;
+      readonly attempt: number;
+    }) => Effect.Effect<IsolationProvision | null, never>;
+  }
+>()("t3/team/Scheduler/DeskIsolationProvisioner") {}
+
+/** Fail closed: without a provisioner, a writing task stays awaiting-isolation. */
+export const isolationProvisionerUnavailable = Layer.succeed(DeskIsolationProvisioner, {
+  provision: Effect.fn("DeskIsolationProvisioner.unavailable")(function* () {
+    return yield* Effect.succeed(null);
+  }),
+});
+
 const make = Effect.gen(function* () {
   const store = yield* TeamStore.TeamStore;
   const bridge = yield* ThreadBridge.ThreadBridge;
@@ -260,6 +294,7 @@ const make = Effect.gen(function* () {
   const leases = yield* FileLeaseStore.FileLeaseStore;
   const planner = yield* Planner;
   const runtime = yield* SchedulerRuntime;
+  const provisioner = yield* Effect.serviceOption(DeskIsolationProvisioner);
 
   const memberOf = (request: DispatchRequest, id: string): MemberRef | undefined =>
     request.members.find((member) => member.id === id);
@@ -267,6 +302,8 @@ const make = Effect.gen(function* () {
   const deliverRequestFor = (
     request: DispatchRequest,
     task: TeamStore.TaskRecord,
+    branch: string | null,
+    worktreePath: string | null,
   ): ThreadBridge.DeliverRequest => ({
     environmentId: request.environmentId,
     workspace: request.scope.workspace,
@@ -277,8 +314,8 @@ const make = Effect.gen(function* () {
     attempt: task.attempt,
     projectId: request.projectId,
     modelSelection: request.modelSelection,
-    branch: request.branch,
-    worktreePath: request.worktreePath,
+    branch,
+    worktreePath,
     ...(request.toolOverrides === undefined ? {} : { toolOverrides: request.toolOverrides }),
     createdBy: request.createdBy,
     creationSource: request.creationSource,
@@ -287,6 +324,8 @@ const make = Effect.gen(function* () {
   const claimInputFor = (
     request: DispatchRequest,
     task: TeamStore.TaskRecord,
+    branch: string | null,
+    worktreePath: string | null,
   ): TeamStore.ClaimTaskReserveInput => {
     const message = `task:${task.id}`;
     return {
@@ -305,8 +344,8 @@ const make = Effect.gen(function* () {
       ),
       projectId: request.projectId,
       modelSelection: request.modelSelection,
-      branch: request.branch,
-      worktreePath: request.worktreePath,
+      branch,
+      worktreePath,
       ...(request.toolOverrides === undefined ? {} : { toolOverrides: request.toolOverrides }),
       createdBy: request.createdBy,
       creationSource: request.creationSource,
@@ -341,9 +380,11 @@ const make = Effect.gen(function* () {
 
   const startOne = Effect.fn("Scheduler.start")(function* (
     request: DispatchRequest,
-    claimed: StartedTask,
+    claimed: ClaimedTask,
   ) {
-    const result = yield* bridge.deliver(deliverRequestFor(request, claimed.task));
+    const result = yield* bridge.deliver(
+      deliverRequestFor(request, claimed.task, claimed.branch, claimed.worktreePath),
+    );
     // `running` reflects an actual start, never the claim; a blocked send stays claimed.
     if (result.status === "sent" || result.status === "replayed") {
       const running = yield* store.startTask(request.scope, claimed.task.id, claimed.task.revision);
@@ -372,7 +413,7 @@ const make = Effect.gen(function* () {
     const jobs = tasks.map((t) => ({ id: t.id, member: t.member, deps: t.deps, state: t.state }));
     const readyIds = ready(jobs, remaining);
 
-    const claimed: StartedTask[] = [];
+    const claimed: ClaimedTask[] = [];
     const queued: string[] = [];
     const blocked: BlockedTask[] = [];
     const instanceCount = new Map<string, number>();
@@ -396,9 +437,25 @@ const make = Effect.gen(function* () {
       }
       // B7 isolation ruling: a writing task without an isolated target never touches the shared tree.
       const writeMode = chooseWriteMode(isolation, task.files);
-      if (writeMode !== "direct" && request.worktreePath === null) {
-        blocked.push({ id, reason: "awaiting-isolation" });
-        continue;
+      let branch = request.branch;
+      let worktreePath = request.worktreePath;
+      if (writeMode !== "direct" && worktreePath === null) {
+        // Provision an isolated checkout from committed HEAD; a missing/failed provisioner
+        // leaves the task blocked, never a direct shared-tree write.
+        const provisioned = Option.isSome(provisioner)
+          ? yield* provisioner.value.provision({
+              projectId: request.projectId,
+              taskId: id,
+              member: task.member,
+              attempt: task.attempt,
+            })
+          : null;
+        if (provisioned === null) {
+          blocked.push({ id, reason: "awaiting-isolation" });
+          continue;
+        }
+        branch = provisioned.branch;
+        worktreePath = provisioned.worktreePath;
       }
       const leaseState = yield* leases.acquire(
         { workspace: request.scope.workspace, room: request.scope.room, taskId: id },
@@ -408,13 +465,15 @@ const make = Effect.gen(function* () {
         queued.push(id);
         continue;
       }
-      const result = yield* store.claimTaskAndReserve(claimInputFor(request, task));
+      const result = yield* store.claimTaskAndReserve(
+        claimInputFor(request, task, branch, worktreePath),
+      );
       if (result.task === null) {
         queued.push(id);
         continue;
       }
       instanceCount.set(member.instance, (instanceCount.get(member.instance) ?? 0) + 1);
-      claimed.push({ task: result.task, writeMode });
+      claimed.push({ task: result.task, writeMode, branch, worktreePath });
     }
 
     const started: StartedTask[] = [];
@@ -459,17 +518,22 @@ const make = Effect.gen(function* () {
         artifact: null,
         error: null,
       };
-      const result = yield* bridge.deliver(deliverRequestFor(request, direct));
+      const result = yield* bridge.deliver(
+        deliverRequestFor(request, direct, request.branch, request.worktreePath),
+      );
       return {
         kind: "direct" as const,
         delivered: result.status === "sent" || result.status === "replayed",
       };
     }
-    const planned = yield* planner.plan({
-      text: request.text,
-      members: memberIds,
-      leader: request.leader,
-    });
+    const planned =
+      request.plannedTasks !== undefined
+        ? ({ tasks: request.plannedTasks } satisfies PlannerBreakdown)
+        : yield* planner.plan({
+            text: request.text,
+            members: memberIds,
+            leader: request.leader,
+          });
     const breakdown = planned ?? manualBreakdown(request.text, memberIds, request.leader);
     const problem = validateBreakdown(breakdown.tasks, memberIds);
     if (problem !== null) return yield* new SchedulerValidationError({ problem });

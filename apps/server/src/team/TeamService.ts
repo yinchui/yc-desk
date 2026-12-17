@@ -1,7 +1,9 @@
 import {
   acceptScope,
+  CommandId,
   decodeDeskActionBody,
   DeskRoster,
+  MessageId,
   ProjectId,
   validRoster,
   type DeskCommand,
@@ -14,6 +16,7 @@ import {
   type Roster,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -29,7 +32,7 @@ import * as Stream from "effect/Stream";
 import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
-import { workspaceKey } from "./Delivery.ts";
+import { routerThreadId, workspaceKey } from "./Delivery.ts";
 import { sortClaims } from "./FileClaims.ts";
 import { listLocalCandidates } from "./LocalProvider.ts";
 import * as PolicyStore from "./PolicyStore.ts";
@@ -38,6 +41,7 @@ import * as Recovery from "./Recovery.ts";
 import { expandAll, route } from "./Route.ts";
 import * as RouterSession from "./RouterSession.ts";
 import * as Scheduler from "./Scheduler.ts";
+import { validateBreakdown } from "./Scheduler.ts";
 import * as TeamRelay from "./TeamRelay.ts";
 import * as TeamStore from "./TeamStore.ts";
 import * as ThreadBridge from "./ThreadBridge.ts";
@@ -195,6 +199,10 @@ const encodeJsonString = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown)
 
 /** How often the live publisher scans scopes with active subscribers. */
 const SCAN_INTERVAL = "100 millis";
+/** Persistent scan failures are logged at most once per window, not every tick. */
+const SCAN_ERROR_LOG_INTERVAL_MS = 30_000;
+/** How long an auto-routing decision may take before the post records without delivery. */
+const DESK_ROUTER_TIMEOUT_MS = 60_000;
 
 /**
  * A canonical, key-order-insensitive identity for a decoded command body: a retry whose
@@ -232,7 +240,6 @@ const make = Effect.gen(function* () {
   // One live bus per TeamService instance; publication serializes so the seq
   // watermark never skips a committed row (single-writer SQLite commits in seq order).
   const events = yield* PubSub.unbounded<DeskEvent>();
-  const publishMutex = yield* Semaphore.make(1);
 
   // Per-scope tail publisher state: command completion and the background scan advance one
   // watermark, so every writer's row reaches active subscribers once (restart republishes
@@ -242,27 +249,45 @@ const make = Effect.gen(function* () {
     readonly room: string;
     readonly projectId: string;
     readonly watermark: Ref.Ref<number>;
+    /** Serializes every scan of this scope so the watermark never regresses or splits. */
+    readonly lock: Semaphore.Semaphore;
   };
   const scopeRegistrations = new Map<string, ScopeRegistration>();
   const scopeKey = (workspace: string, room: string) => `${workspace}\u0000${room}`;
+  /** Creation itself is atomic so concurrent subscribers share one watermark. */
+  const registryMutex = yield* Semaphore.make(1);
+  const lastScanErrorLogged = yield* Ref.make(0);
+
+  /** Logs a tail-scan failure at most once per SCAN_ERROR_LOG_INTERVAL_MS. */
+  const logScanError = Effect.fn("TeamService.logScanError")(function* (error: unknown) {
+    const now = yield* Clock.currentTimeMillis;
+    const last = yield* Ref.get(lastScanErrorLogged);
+    if (now - last < SCAN_ERROR_LOG_INTERVAL_MS) return;
+    yield* Ref.set(lastScanErrorLogged, now);
+    yield* Effect.logWarning("Desk event tail scan failed.", { cause: error });
+  });
 
   const registrationFor = (workspace: string, room: string, projectId: string, floor: number) =>
-    Effect.suspend(() => {
-      const key = scopeKey(workspace, room);
-      const existing = scopeRegistrations.get(key);
-      if (existing !== undefined) return Effect.succeed(existing);
-      return Effect.gen(function* () {
-        const watermark = yield* Ref.make(floor);
-        const registration: ScopeRegistration = {
-          workspace,
-          room,
-          projectId,
-          watermark,
-        };
-        scopeRegistrations.set(key, registration);
-        return registration;
-      });
-    });
+    registryMutex.withPermit(
+      Effect.suspend(() => {
+        const key = scopeKey(workspace, room);
+        const existing = scopeRegistrations.get(key);
+        if (existing !== undefined) return Effect.succeed(existing);
+        return Effect.gen(function* () {
+          const watermark = yield* Ref.make(floor);
+          const lock = yield* Semaphore.make(1);
+          const registration: ScopeRegistration = {
+            workspace,
+            room,
+            projectId,
+            watermark,
+            lock,
+          };
+          scopeRegistrations.set(key, registration);
+          return registration;
+        });
+      }),
+    );
 
   /** Publishes every committed row after the registration's watermark; receipts are skipped. */
   const scanRegistration = Effect.fn("TeamService.scanRegistration")(function* (
@@ -304,13 +329,14 @@ const make = Effect.gen(function* () {
   };
 
   /** Publishes every row committed after `floor` (the pre-command high water). */
-  const publishNew = (scope: TeamStore.TeamScope, projectId: string, floor: number) =>
-    publishMutex.withPermit(
-      Effect.gen(function* () {
-        const registration = yield* registrationFor(scope.workspace, scope.room, projectId, floor);
-        yield* scanRegistration(registration);
-      }),
-    );
+  const publishNew = Effect.fn("TeamService.publishNew")(function* (
+    scope: TeamStore.TeamScope,
+    projectId: string,
+    floor: number,
+  ) {
+    const registration = yield* registrationFor(scope.workspace, scope.room, projectId, floor);
+    yield* registration.lock.withPermit(scanRegistration(registration));
+  });
 
   const verifyProject = Effect.fn("TeamService.verifyProject")(function* (projectId: ProjectId) {
     const project = yield* projects.get(projectId);
@@ -371,6 +397,51 @@ const make = Effect.gen(function* () {
     return record;
   });
 
+  /**
+   * Auto-routing: a post with `auto` and no structured target asks the dedicated plan +
+   * approval-required router thread for picks; an unavailable router, an ambiguous answer
+   * or a timeout waits for the user (null) instead of guessing recipients.
+   */
+  const autoRoutePicks = Effect.fn("TeamService.autoRoutePicks")(function* (
+    input: DeskCommand,
+    body: { readonly text: string; readonly modelSelection?: ModelSelection | undefined },
+    roster: Roster,
+    scope: TeamStore.TeamScope,
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+  ) {
+    const selection = body.modelSelection ?? (yield* defaultModelSelection());
+    if (selection === null) return null;
+    const threadId = routerThreadId(scope.workspace, scope.room);
+    const ensured = yield* bridge
+      .ensureRouterThread({
+        environmentId,
+        workspace: scope.workspace,
+        room: scope.room,
+        projectId,
+        modelSelection: selection,
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    if (ensured === null) return null;
+    return yield* router.route(
+      { roster, to: [], auto: true, text: body.text },
+      {
+        projectId,
+        threadId,
+        commandId: CommandId.make(`command:desk:route:${encodeURIComponent(input.requestId)}`),
+        messageId: MessageId.make(`message:desk:route:${encodeURIComponent(input.requestId)}`),
+        modelSelection: selection,
+        createdBy: "user",
+        creationSource: "web",
+        timeoutMs: DESK_ROUTER_TIMEOUT_MS,
+      },
+    );
+  });
+
   const claimsKey = (claims: readonly { readonly path: string; readonly write: boolean }[]) =>
     sortClaims([...claims])
       .map((claim) => `${claim.write ? "w" : "r"}:${claim.path}`)
@@ -425,7 +496,15 @@ const make = Effect.gen(function* () {
           }
           const rosterJson = encodeJsonString(body.roster);
           const record = yield* store.setup(workspace);
-          if (record !== undefined && record.roster === rosterJson) {
+          // The crash-window probe compares the persisted roster semantically (key order in
+          // stored JSON may differ), so an interrupted saveRoster+decide continues instead
+          // of failing on the bumped revision.
+          const storedRoster = record === undefined ? null : decodeStoredRoster(record.roster);
+          if (
+            record !== undefined &&
+            storedRoster !== null &&
+            stableStringify(storedRoster) === stableStringify(body.roster)
+          ) {
             // The roster write of an interrupted earlier attempt is already durable:
             // continue the confirm from the current revision instead of failing on the
             // bumped revision (crash window between saveRoster and decide).
@@ -457,6 +536,10 @@ const make = Effect.gen(function* () {
           return yield* deskFailure("state", `Workspace ${workspace} has no valid roster.`);
         }
         const memberIds = roster.members.map((member) => member.id);
+        const hasBreakdown = body.tasks !== undefined;
+        if (hasBreakdown && body.tasks.length === 0) {
+          return yield* deskFailure("plan", "A post with tasks must include at least one task.");
+        }
         const resolved = route({
           members: memberIds,
           to: expandAll(body.to, memberIds),
@@ -464,19 +547,59 @@ const make = Effect.gen(function* () {
           auto: body.auto,
           picks: [],
         });
-        // Null means "wait for the user to name recipients"; never a broadcast.
-        if (resolved === null) return yield* receipt();
+        const projectId = ProjectId.make(input.projectId);
+        // A task breakdown names its own workers, so it bypasses recipient routing; plain
+        // posts resolve recipients (or wait for the user via auto-routing), never broadcast.
+        const targets = hasBreakdown
+          ? (resolved ?? [])
+          : (resolved ??
+            (body.auto && body.to.length === 0 && roster.leader === null
+              ? yield* autoRoutePicks(input, body, roster, scope, environmentId, projectId)
+              : null));
+        if (!hasBreakdown && targets === null) return yield* receipt();
+        const recipients = targets ?? [];
         const modelSelection = body.modelSelection ?? (yield* defaultModelSelection());
         if (modelSelection === null) return yield* receipt();
-        const projectId = ProjectId.make(input.projectId);
         const delivery = Effect.gen(function* () {
           // Note: simple posts deliver to every resolved recipient, while Scheduler's own
           // direct path targets only the leader/single member; and isSimple's <=200-char
           // '?' heuristic classifies the text as a read-only direct delivery (B9's rule) —
           // a short imperative question could pass as "simple". C13+ may refine the heuristic.
-          if (Scheduler.isSimple(body.text)) {
+          if (hasBreakdown) {
+            // Client-edited manual breakdown: validated against the same-room roster (members,
+            // reviewers, ids, deps, cycles) then dispatched as a task graph with the planner
+            // skipped; policy and file leases still run in the scheduler.
+            const problem = validateBreakdown(
+              body.tasks.map((task) => ({
+                id: task.id,
+                title: task.title,
+                member: task.member,
+                deps: task.deps,
+                reviewer: task.reviewer,
+                files: task.files,
+              })),
+              memberIds,
+            );
+            if (problem !== null) {
+              return yield* deskFailure("graph", `Task breakdown is invalid: ${problem}.`);
+            }
+            yield* scheduler.dispatch({
+              scope,
+              text: body.text,
+              members: memberRefs(roster),
+              leader: roster.leader,
+              environmentId,
+              projectId,
+              modelSelection,
+              branch: null,
+              worktreePath: null,
+              createdBy: "user",
+              creationSource: "web",
+              plannedTasks: body.tasks,
+            });
+          } else if (Scheduler.isSimple(body.text)) {
             yield* Effect.forEach(
-              resolved,
+              recipients,
               (member) =>
                 bridge.deliver({
                   environmentId,
@@ -679,7 +802,7 @@ const make = Effect.gen(function* () {
           );
         }
         // The task revision is resolved server-side for the same reason as assign.
-        yield* scheduler.review({
+        const result = yield* scheduler.review({
           scope,
           taskId: body.taskId,
           attempt: task.attempt,
@@ -687,6 +810,14 @@ const make = Effect.gen(function* () {
           accepted: body.accepted,
           opinion: body.opinion,
         });
+        // A store-level no-op (a concurrent transition or a duplicate review) must not
+        // confirm success: surface a clean stale result instead of a receipt.
+        if (!result.changed) {
+          return yield* deskFailure(
+            "stale",
+            `Task ${body.taskId} was already reviewed or moved; re-read before reviewing again.`,
+          );
+        }
         return yield* receipt();
       }
     }
@@ -765,6 +896,14 @@ const make = Effect.gen(function* () {
         const existing = yield* sql<{ readonly body: string }>`
           SELECT body FROM yc_event
           WHERE workspace = ${workspace} AND room = ${input.room} AND id = ${receiptId}`;
+        if (existing.length === 0) {
+          // The winner's failed attempt deleted the receipt between our insert and select:
+          // surface a clean retryable response instead of a defect.
+          return yield* deskFailure(
+            "pending",
+            `Team command ${input.requestId} is still being applied; retry shortly.`,
+          );
+        }
         const stored = parseReceipt(existing[0]!.body);
         if (stored === null || stored.canonical !== canonical) {
           return yield* deskFailure(
@@ -856,8 +995,8 @@ const make = Effect.gen(function* () {
         // non-command writer's rows reach the live subscriber (deterministic: tests advance
         // the TestClock instead of sleeping).
         yield* Effect.forkScoped(
-          scanRegistration(registration).pipe(
-            Effect.ignore,
+          registration.lock.withPermit(scanRegistration(registration)).pipe(
+            Effect.catch((error) => logScanError(error)),
             Effect.repeat(Schedule.spaced(SCAN_INTERVAL)),
           ),
         );

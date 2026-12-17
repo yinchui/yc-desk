@@ -68,6 +68,7 @@ import * as ThreadImportService from "./ThreadImportService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
 import * as TeamFileLeaseStore from "../team/FileLeaseStore.ts";
+import * as TeamDeskWorktreeProvisioner from "../team/DeskWorktreeProvisioner.ts";
 import * as TeamPolicyStore from "../team/PolicyStore.ts";
 import * as TeamRecovery from "../team/Recovery.ts";
 import * as TeamRelay from "../team/TeamRelay.ts";
@@ -285,10 +286,10 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImp
   ),
 );
 
-// C12 team runtime: 4 machine / 2 per-instance slots so dual members run in the real app.
-// Enforcement stays fail-closed: no local CLI driver is assumed to enforce file isolation
-// or provider policy, so a writing task awaits an isolated worktree (never a shared-tree
-// write). Deferred wiring owners/procedures are recorded in task-12-report.md.
+// C12 team runtime: 4 machine / 2 per-instance slots; writing tasks get an isolated
+// git worktree from committed HEAD (DeskWorktreeProvisioner, owned by C12) or stay
+// awaiting-isolation. Tracked later scope: worktree merge-back/cleanup, model-based
+// planner; details in task-12-report.md.
 export const layerTeamSchedulerRuntime = Layer.succeed(TeamScheduler.SchedulerRuntime, {
   wholeMachineSlots: Effect.fn("SchedulerRuntime.wholeMachineSlots")(function* () {
     return yield* Effect.succeed(4);
@@ -310,7 +311,7 @@ export const layerTeamSchedulerRuntime = Layer.succeed(TeamScheduler.SchedulerRu
   }),
 });
 
-/** C13+ replaces this with a real local-instance planner; the manual breakdown fallback stays. */
+/** A model-based planner is a tracked later scope; the manual breakdown fallback stays. */
 export const layerTeamPlanner = TeamScheduler.plannerUnavailable;
 
 const layerTeamStoreProvided = Layer.mergeAll(
@@ -353,6 +354,8 @@ export const layerTeam = TeamService.layer.pipe(
           ),
         ),
       ),
+      // C12 owns isolated worktree provisioning; GitWorkflowService is provided at app level.
+      TeamDeskWorktreeProvisioner.layer,
     ),
   ),
 );

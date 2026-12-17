@@ -7200,7 +7200,14 @@ const deskSchedulerRuntimeFailClosed = Layer.succeed(TeamScheduler.SchedulerRunt
     Effect.succeed({ runtimeMode: false, toolAllowlist: false, resourceBounds: false }),
 });
 
-const makeDeskTeamStack = (state: DeskFakeState, projects: ReadonlySet<ProjectId>) => {
+const makeDeskTeamStack = (
+  state: DeskFakeState,
+  projects: ReadonlySet<ProjectId>,
+  options: {
+    readonly provisioner?: TeamScheduler.DeskIsolationProvisioner["Service"];
+    readonly router?: TeamRouterSession.RouterSession["Service"];
+  } = {},
+) => {
   const storeLayer = TeamStore.layer;
   const leasesLayer = TeamFileLeaseStore.layer;
   const policyLayer = TeamPolicyStore.layer;
@@ -7236,13 +7243,16 @@ const makeDeskTeamStack = (state: DeskFakeState, projects: ReadonlySet<ProjectId
     Layer.provideMerge(policyLayer),
     Layer.provideMerge(bridgeLayer),
   );
-  const routerLayer = TeamRouterSession.layer.pipe(Layer.provide(tmLayer));
+  const routerLayer =
+    options.router !== undefined
+      ? Layer.succeed(TeamRouterSession.RouterSession, options.router)
+      : TeamRouterSession.layer.pipe(Layer.provide(tmLayer));
   const relayLayer = TeamRelay.layer.pipe(
     Layer.provideMerge(storeLayer),
     Layer.provideMerge(bridgeLayer),
     Layer.provide(TeamRelay.defaultConfigLayer),
   );
-  return TeamService.layer.pipe(
+  const base = TeamService.layer.pipe(
     Layer.provideMerge(storeLayer),
     Layer.provideMerge(bridgeLayer),
     Layer.provideMerge(schedulerLayer),
@@ -7253,6 +7263,11 @@ const makeDeskTeamStack = (state: DeskFakeState, projects: ReadonlySet<ProjectId
     Layer.provide(identityLayer),
     Layer.provide(projectsLayer),
   );
+  return options.provisioner === undefined
+    ? base
+    : base.pipe(
+        Layer.provide(Layer.succeed(TeamScheduler.DeskIsolationProvisioner, options.provisioner)),
+      );
 };
 
 const makeDeskClient = Effect.fn("test.makeDeskClient")(function* (options: {
@@ -7261,13 +7276,16 @@ const makeDeskClient = Effect.fn("test.makeDeskClient")(function* (options: {
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly projects: ReadonlySet<ProjectId>;
   readonly state: DeskFakeState;
+  readonly provisioner?: TeamScheduler.DeskIsolationProvisioner["Service"];
+  readonly router?: TeamRouterSession.RouterSession["Service"];
 }) {
   const sql = yield* SqlClient.SqlClient;
   const services = Layer.mergeAll(
     layerUnusedConfigRpcServices,
-    makeDeskTeamStack(options.state, options.projects).pipe(
-      Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
-    ),
+    makeDeskTeamStack(options.state, options.projects, {
+      ...(options.provisioner === undefined ? {} : { provisioner: options.provisioner }),
+      ...(options.router === undefined ? {} : { router: options.router }),
+    }).pipe(Layer.provide(Layer.succeed(SqlClient.SqlClient, sql))),
     Layer.succeed(SqlClient.SqlClient, sql),
     Layer.mock(ExternalLauncher.ExternalLauncher)({}),
     Layer.mock(UsageLimitSources.UsageLimitSources)({}),
@@ -7919,5 +7937,209 @@ it.effect("C12 各动作经 RPC 可达且暂停事件可见", () =>
     const paused = yield* sql<{ readonly count: number }>`
       SELECT COUNT(*) AS count FROM yc_event WHERE workspace = ${workspaceA} AND id = 'pause'`;
     assert.strictEqual(paused[0]?.count, 0);
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
+const makeDeskProvisioner = (
+  hits: ReadonlyArray<{
+    readonly taskId: string;
+    readonly branch: string;
+    readonly worktreePath: string;
+  }>,
+  calls: Array<string>,
+) =>
+  ({
+    provision: ({ taskId, attempt }: { readonly taskId: string; readonly attempt: number }) =>
+      Effect.sync(() => {
+        calls.push(`provision:${taskId}:${attempt}`);
+        const hit = hits.find((entry) => entry.taskId === taskId);
+        return hit === undefined ? null : { branch: hit.branch, worktreePath: hit.worktreePath };
+      }),
+  }) as unknown as TeamScheduler.DeskIsolationProvisioner["Service"];
+
+const makeDeskRouter = (picks: ReadonlyArray<string> | null) =>
+  ({
+    route: () => Effect.succeed(picks),
+    invalidate: () => Effect.void,
+  }) as unknown as TeamRouterSession.RouterSession["Service"];
+
+it.effect("C12 双订阅并发直写事件各恰好一次且按序", () =>
+  Effect.gen(function* () {
+    const state = makeDeskFakeState();
+    const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    const sql = yield* SqlClient.SqlClient;
+    const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
+    yield* seedDeskWorkspace(workspaceA, "team", ["m1"]);
+    yield* client[WS_METHODS.deskCommand](deskCommandPayload({ requestId: "base-1" }));
+
+    const cursor = { projectId: "desk-project", room: DESK_ROOM, after: 0 };
+    const streamA = client[WS_METHODS.deskSubscribe](cursor);
+    const streamB = client[WS_METHODS.deskSubscribe](cursor);
+
+    for (const id of ["d1", "d2", "d3", "d4", "d5"]) {
+      yield* sql`INSERT INTO yc_event (workspace, room, id, body)
+        VALUES (${workspaceA}, ${DESK_ROOM}, ${id},
+          '{"type":"progress","target":"m1","sender":"m1","text":"x","replyTo":null,"depth":0}')`;
+    }
+    // Both per-subscription scanners race over the shared per-scope lock: every row must
+    // reach each subscriber exactly once, in seq order, with no watermark regression.
+    yield* TestClock.adjust("3 seconds");
+    const [eventsA, eventsB] = yield* Effect.all(
+      [
+        streamA.pipe(Stream.take(6), Stream.runCollect),
+        streamB.pipe(Stream.take(6), Stream.runCollect),
+      ],
+      { concurrency: 2 },
+    );
+    const expected = ["post:base-1", "d1", "d2", "d3", "d4", "d5"];
+    for (const events of [eventsA, eventsB]) {
+      const ids = Array.from(events).map((event) => event.id);
+      const seqs = Array.from(events).map((event) => event.seq);
+      assert.deepEqual(ids, expected);
+      assert.deepEqual(
+        seqs,
+        [...seqs].sort((a, b) => a - b),
+      );
+      assert.strictEqual(new Set(seqs).size, seqs.length);
+    }
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
+it.effect("C12 写任务经隔离worktree供给投递且失败保持阻塞", () =>
+  Effect.gen(function* () {
+    const calls: Array<string> = [];
+    const provisioner = makeDeskProvisioner(
+      [{ taskId: "w1", branch: "yc-desk/task/w1-1", worktreePath: "C:\\yc\\wt-w1" }],
+      calls,
+    );
+    const state = makeDeskFakeState();
+    const client = yield* makeDeskClient({ ...localDeskOptions, state, provisioner });
+    const sql = yield* SqlClient.SqlClient;
+    const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
+    yield* seedDeskWorkspace(workspaceA, "team", ["m1", "m2"]);
+    // Mode B so the write task passes policy and reaches the isolation provisioner.
+    yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({ requestId: "policy-0", action: "policy", body: { mode: "B" } }),
+    );
+
+    // An edited breakdown creates write tasks; the scheduler provisions an isolated
+    // worktree and the delivery event persists branch/worktree metadata (B11 recovery).
+    yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "tasks-1",
+        action: "post",
+        body: {
+          text: "Build the feature",
+          to: [],
+          auto: false,
+          modelSelection: { instanceId: DESK_INSTANCE, model: "desk-model" },
+          tasks: [
+            {
+              id: "w1",
+              title: "Build",
+              member: "m1",
+              deps: [],
+              reviewer: "m2",
+              files: [{ path: "src/a.ts", write: true }],
+            },
+            {
+              id: "w2",
+              title: "Docs",
+              member: "m2",
+              deps: [],
+              reviewer: null,
+              files: [{ path: "docs/b.md", write: true }],
+            },
+          ],
+        },
+      }),
+    );
+    const w1Event = yield* sql<{ readonly body: string }>`
+      SELECT body FROM yc_event WHERE workspace = ${workspaceA} AND room = ${DESK_ROOM} AND id = 'task:w1'`;
+    const w1Body = JSON.parse(w1Event[0]!.body) as {
+      readonly branch: string | null;
+      readonly worktreePath: string | null;
+    };
+    assert.strictEqual(w1Body.worktreePath, "C:\\yc\\wt-w1");
+    assert.strictEqual(w1Body.branch, "yc-desk/task/w1-1");
+    const w1 = yield* sql<{ readonly body: string }>`
+      SELECT body FROM yc_task WHERE workspace = ${workspaceA} AND room = ${DESK_ROOM} AND id = 'task:w1'`;
+    assert.strictEqual((JSON.parse(w1[0]!.body) as { readonly state: string }).state, "running");
+
+    // w2 has no provisioned path: it stays queued, blocked awaiting-isolation, and never
+    // writes the shared tree.
+    const w2 = yield* sql<{ readonly body: string }>`
+      SELECT body FROM yc_task WHERE workspace = ${workspaceA} AND room = ${DESK_ROOM} AND id = 'task:w2'`;
+    assert.strictEqual((JSON.parse(w2[0]!.body) as { readonly state: string }).state, "queued");
+    const w2Delivery = yield* sql<{ readonly count: number }>`
+      SELECT COUNT(*) AS count FROM yc_delivery
+      WHERE workspace = ${workspaceA} AND room = ${DESK_ROOM} AND msg = 'task:w2'`;
+    assert.strictEqual(w2Delivery[0]?.count, 0);
+    assert.deepEqual(calls, ["provision:w1:1", "provision:w2:1"]);
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
+it.effect("C12 自动路由经只读路由线程得到 picks 或等待", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
+    const rosterNoLeader = { ...deskRoster(["m1", "m2"]), leader: null };
+    yield* sql`INSERT INTO yc_workspace (workspace, revision, mode, policy, roster)
+      VALUES (${workspaceA}, 0, 'team', '{}', ${JSON.stringify(rosterNoLeader)})`;
+
+    // The stub router returns picks; the post must deliver to the picked member through
+    // the dedicated plan + approval-required router thread (no model was called).
+    const state = makeDeskFakeState();
+    const client = yield* makeDeskClient({
+      ...localDeskOptions,
+      state,
+      router: makeDeskRouter(["m1"]),
+    });
+    yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "auto-1",
+        action: "post",
+        body: {
+          text: "Do the thing?",
+          to: [],
+          auto: true,
+          modelSelection: { instanceId: DESK_INSTANCE, model: "desk-model" },
+        },
+      }),
+    );
+    const delivered = yield* sql<{ readonly count: number }>`
+      SELECT COUNT(*) AS count FROM yc_delivery WHERE workspace = ${workspaceA} AND room = ${DESK_ROOM}`;
+    assert.strictEqual(delivered[0]?.count, 1);
+    const routerThread = [...state.threads.values()].find(
+      (thread) => thread.interactionMode === "plan",
+    );
+    assert.strictEqual(routerThread?.runtimeMode, "approval-required");
+
+    // A router that declines (ambiguous / unavailable) waits for the user: the request is
+    // recorded but nothing is delivered.
+    const state2 = makeDeskFakeState();
+    const client2 = yield* makeDeskClient({
+      ...localDeskOptions,
+      state: state2,
+      router: makeDeskRouter(null),
+    });
+    yield* client2[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "auto-2",
+        action: "post",
+        body: {
+          text: "Do it?",
+          to: [],
+          auto: true,
+          modelSelection: { instanceId: DESK_INSTANCE, model: "desk-model" },
+        },
+      }),
+    );
+    const still = yield* sql<{ readonly count: number }>`
+      SELECT COUNT(*) AS count FROM yc_delivery WHERE workspace = ${workspaceA} AND room = ${DESK_ROOM}`;
+    assert.strictEqual(still[0]?.count, 1);
+    const requests = yield* sql<{ readonly count: number }>`
+      SELECT COUNT(*) AS count FROM yc_request WHERE workspace = ${workspaceA}`;
+    assert.strictEqual(requests[0]?.count, 2);
   }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
 );

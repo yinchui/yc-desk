@@ -57,6 +57,17 @@ export type DeskError = typeof DeskError.Type;
 export const DeskFileClaim = Schema.Struct({ path: Schema.String, write: Schema.Boolean });
 export type DeskFileClaim = typeof DeskFileClaim.Type;
 
+/** One task of a client-edited manual breakdown submitted with a post. */
+export const DeskTaskDraft = Schema.Struct({
+  id: Schema.String,
+  title: Schema.String,
+  member: Schema.String,
+  deps: Schema.Array(Schema.String),
+  reviewer: Schema.NullOr(Schema.String),
+  files: Schema.Array(DeskFileClaim),
+});
+export type DeskTaskDraft = typeof DeskTaskDraft.Type;
+
 /** draft: targets, candidate instance ids, the draft, and a discussion flag.
  *  A discussion session never receives the original task's execution authority. */
 export const DeskDraftBody = Schema.Struct({
@@ -76,13 +87,15 @@ export type DeskChooseBody = typeof DeskChooseBody.Type;
 
 /** post: the text, structured recipients, auto-routing, an optional reply link, and
  *  an optional model selection; without one the server falls back to the first ready
- *  local candidate's first model. */
+ *  local candidate's first model. An optional client-edited task breakdown turns the
+ *  post into a graph dispatch (validated against the same-room roster). */
 export const DeskPostBody = Schema.Struct({
   text: Schema.String,
   to: Schema.Array(Schema.String),
   auto: Schema.Boolean,
   replyTo: Schema.optional(Schema.String),
   modelSelection: Schema.optional(ModelSelection),
+  tasks: Schema.optional(Schema.Array(DeskTaskDraft)),
 });
 export type DeskPostBody = typeof DeskPostBody.Type;
 
