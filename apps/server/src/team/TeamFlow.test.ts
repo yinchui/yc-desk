@@ -1137,6 +1137,65 @@ it.effect("YC Desk 排队任务可停止且恢复团队后自动排水启动", (
   }).pipe(Effect.provide(sqlite)),
 );
 
+it.effect("YC Desk 停止中的任务再次停止会探测终态并完成 stopped", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const sql = yield* SqlClient.SqlClient;
+    const state = makeFakeState();
+    return yield* withStack(
+      state,
+      undefined,
+      Effect.gen(function* () {
+        const service = yield* TeamService.TeamService;
+        const store = yield* TeamStore.TeamStore;
+        yield* seedTeamWorkspace(["m1"], "m1");
+        yield* service.command(
+          deskCommandPayload({
+            requestId: "run-1",
+            revision: 0,
+            body: { text: "运行中的任务", to: ["m1"], auto: false, modelSelection: TEST_MODEL },
+          }),
+          DESK_CTX,
+        );
+        const running = (yield* store.readTasks(SCOPE)).find(
+          (task) => task.title === "运行中的任务",
+        );
+        assert.isDefined(running);
+        assert.strictEqual(running?.state, "running");
+        // First stop requests interrupt: state becomes stopping (not falsely terminal).
+        yield* service.command(
+          deskCommandPayload({
+            requestId: "stop-run-1",
+            revision: 0,
+            action: "stop",
+            body: { taskId: running!.id, attempt: running!.attempt },
+          }),
+          DESK_CTX,
+        );
+        assert.strictEqual((yield* store.readTask(SCOPE, running!.id)).state, "stopping");
+        // The provider run has finished (e.g. after a restart): stopping again finalizes it.
+        for (const [id, run] of state.runs) {
+          state.runs.set(id, { id: run.id, status: "cancelled" });
+        }
+        yield* service.command(
+          deskCommandPayload({
+            requestId: "stop-run-2",
+            revision: 0,
+            action: "stop",
+            body: { taskId: running!.id, attempt: running!.attempt },
+          }),
+          DESK_CTX,
+        );
+        const stopped = yield* store.readTask(SCOPE, running!.id);
+        assert.strictEqual(stopped.state, "failed");
+        assert.strictEqual(stopped.error, "stopped");
+        assert.strictEqual(state.sendCalls, 1);
+      }),
+      sql,
+    );
+  }).pipe(Effect.provide(sqlite)),
+);
+
 it.effect("C16 无负责人固定点名只投点名成员；自动路由歧义等待不投递", () =>
   Effect.gen(function* () {
     yield* runMigrations();

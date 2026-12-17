@@ -7,6 +7,7 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import * as FileLeaseStore from "./FileLeaseStore.ts";
+import { memberThreadId, sendCommandId } from "./Delivery.ts";
 import * as PolicyStore from "./PolicyStore.ts";
 import * as TeamStore from "./TeamStore.ts";
 import * as ThreadBridge from "./ThreadBridge.ts";
@@ -288,10 +289,45 @@ const make = Effect.gen(function* () {
       yield* leases.release(leaseKey(input.scope, task.id), { terminal: true });
       return { id: task.id, kind: "terminal" as const };
     }
+    if (task.state === "stopping") {
+      // A previous stop request only reached "stopping". Probe the provider run: if it is
+      // terminal (or there was no run), finalize the stop; otherwise interrupt again.
+      const delivery = yield* store.deliveryState(taskAttempt(input.scope, task));
+      const probe = yield* bridge.probeDelivery({
+        threadId: memberThreadId(input.scope.workspace, input.scope.room, task.member),
+        commandId: sendCommandId(
+          input.scope.workspace,
+          input.scope.room,
+          `task:${task.id}`,
+          task.member,
+          task.attempt,
+        ),
+        runId: delivery?.run ?? null,
+      });
+      if (
+        TERMINAL_STATUSES.has(probe.status) ||
+        probe.status === "missing" ||
+        probe.status === "neverSent"
+      ) {
+        const failed = yield* store.failTask(
+          input.scope,
+          task.id,
+          task.attempt,
+          task.revision,
+          "stopped",
+        );
+        if (failed.state === "failed") {
+          yield* leases.release(leaseKey(input.scope, task.id), { terminal: true });
+        }
+        return { id: task.id, kind: "terminal" as const };
+      }
+      if (probe.status === "running" || probe.status === "queued") {
+        return yield* interruptOne(input, task);
+      }
+      return { id: task.id, kind: "stopping" as const };
+    }
     if (task.state !== "claimed" && task.state !== "running") {
-      return task.state === "stopping"
-        ? { id: task.id, kind: "stopping" as const }
-        : { id: task.id, kind: "not-running" as const };
+      return { id: task.id, kind: "not-running" as const };
     }
     return yield* interruptOne(input, task);
   });

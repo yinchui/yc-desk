@@ -71,6 +71,7 @@ const STOPPABLE_TASK_STATES: ReadonlySet<string> = new Set([
   "running",
   "queued",
   "blocked",
+  "stopping",
 ]);
 
 export function canReassignTask(task: Pick<DeskTaskSnapshot, "state">, paused: boolean): boolean {

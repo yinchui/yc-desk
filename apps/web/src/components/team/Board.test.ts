@@ -195,6 +195,7 @@ test("C15 动作有效性谓词与任务状态、暂停标记绑定", () => {
   expect(canStopTask(running, false)).toBe(true);
   expect(canStopTask(queued, false)).toBe(true);
   expect(canStopTask(blocked, false)).toBe(true);
+  expect(canStopTask(deskTask({ id: "t-stopping", state: "stopping" }), false)).toBe(true);
   expect(canStopTask(review, false)).toBe(false);
   expect(canReviewTask(review, false)).toBe(true);
   expect(canReviewTask(queued, false)).toBe(false);

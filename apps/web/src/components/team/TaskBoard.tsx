@@ -174,7 +174,8 @@ export default function TaskBoard(props: TaskBoardProps) {
       attempt: task.attempt,
     });
     if (outcome !== null) {
-      props.onTaskUpdated(applyStopReceipt(task));
+      // A stopping task may finalize to failed on the server; let the snapshot carry the truth.
+      if (task.state !== "stopping") props.onTaskUpdated(applyStopReceipt(task));
       props.onConflict(task.id);
     }
   };

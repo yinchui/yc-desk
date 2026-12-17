@@ -198,7 +198,7 @@ export default function TeamWorkspace(props: TeamWorkspaceProps) {
       // The receipt projection bumps the revision, so a stale snapshot can never roll it back.
       const state = useTeamWorkspaceStore.getState();
       const current = state.workspaces[workspace];
-      if (current !== undefined) {
+      if (current !== undefined && task.state !== "stopping") {
         state.setTasks(workspace, mergeTaskSnapshots(current.tasks, [applyStopReceipt(task)]));
       }
       props.onRefreshTasks();
