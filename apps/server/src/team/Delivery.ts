@@ -9,6 +9,7 @@ import {
   ThreadId,
   ThreadToolOverrides,
 } from "@t3tools/contracts";
+import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 
 import type { ThreadManagementSendInput } from "../orchestration-v2/ThreadManagementService.ts";
@@ -135,6 +136,23 @@ export const decodeDeliveryEvent = (raw: string): DeliveryEventBody | null => {
     return null;
   }
 };
+
+/**
+ * Semantic equality for delivery events: legacy rows written before the branch/worktree/tool
+ * metadata fields decode `branch`/`worktreePath` as `undefined`, which is equivalent to the
+ * explicit `null` a fresh reservation writes. A genuine body difference still returns false.
+ */
+export const deliveryEventsEquivalent = (a: DeliveryEventBody, b: DeliveryEventBody): boolean =>
+  a.type === b.type &&
+  a.message === b.message &&
+  a.text === b.text &&
+  a.projectId === b.projectId &&
+  a.createdBy === b.createdBy &&
+  a.creationSource === b.creationSource &&
+  (a.branch ?? null) === (b.branch ?? null) &&
+  (a.worktreePath ?? null) === (b.worktreePath ?? null) &&
+  Equal.equals(a.modelSelection, b.modelSelection) &&
+  Equal.equals(a.toolOverrides, b.toolOverrides);
 
 export type DeliverySendContext = Pick<
   DeliveryEventBody,

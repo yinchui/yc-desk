@@ -775,6 +775,120 @@ it.effect("B11 遗留缺失隔离元数据的工作树投递关闭失败", () =>
   );
 });
 
+it.effect("B11 遗留投递事件语义重放且不覆盖原正文", () => {
+  const state = makeFakeState();
+  const provide = makeProvide(state);
+  return provide(
+    Effect.gen(function* () {
+      const store = yield* TeamStore.TeamStore;
+      const sql = yield* SqlClient.SqlClient;
+      const recovery = yield* Recovery.Recovery;
+      yield* store.reserve({
+        scope: SCOPE,
+        message: "msg-1",
+        text: "hello",
+        member: "m1",
+        attempt: 1,
+        thread: memberThreadId(TEST_WORKSPACE, "r", "m1"),
+        command: sendCommandId(TEST_WORKSPACE, "r", "msg-1", "m1", 1),
+        projectId: TEST_PROJECT,
+        modelSelection: TEST_MODEL,
+        createdBy,
+        creationSource,
+      });
+      // Simulate a legacy delivery event body written before the metadata keys existed.
+      const rows = yield* sql<{ readonly body: string }>`
+        SELECT body FROM yc_event WHERE workspace = ${SCOPE.workspace} AND room = ${SCOPE.room} AND id = 'msg-1'`;
+      const legacy = JSON.parse(rows[0]!.body) as Record<string, unknown>;
+      delete legacy.branch;
+      delete legacy.worktreePath;
+      delete legacy.toolOverrides;
+      const legacyBody = JSON.stringify(legacy);
+      yield* sql`
+        UPDATE yc_event SET body = ${legacyBody}
+        WHERE workspace = ${SCOPE.workspace} AND room = ${SCOPE.room} AND id = 'msg-1'`;
+
+      const result = yield* recovery.recover(recoveryScope());
+      assert.equal(result.dispatched, 1);
+      assert.equal(result.uncertain, 0);
+      assert.equal(state.sendCalls, 1);
+
+      // The legacy stored body is preserved, never overwritten with fresh metadata.
+      const after = yield* sql<{ readonly body: string }>`
+        SELECT body FROM yc_event WHERE workspace = ${SCOPE.workspace} AND room = ${SCOPE.room} AND id = 'msg-1'`;
+      assert.equal(after[0]!.body, legacyBody);
+    }),
+  );
+});
+
+it.effect("B11 投递事件正文真实不一致仍冲突", () => {
+  const state = makeFakeState();
+  const provide = makeProvide(state);
+  return provide(
+    Effect.gen(function* () {
+      const store = yield* TeamStore.TeamStore;
+      const base = {
+        scope: SCOPE,
+        message: "msg-1",
+        member: "m1",
+        attempt: 1,
+        thread: memberThreadId(TEST_WORKSPACE, "r", "m1"),
+        command: sendCommandId(TEST_WORKSPACE, "r", "msg-1", "m1", 1),
+        projectId: TEST_PROJECT,
+        modelSelection: TEST_MODEL,
+        createdBy,
+        creationSource,
+      };
+      yield* store.reserve({ ...base, text: "hello" });
+
+      const result = yield* store.reserve({ ...base, text: "different" }).pipe(Effect.result);
+      assert.isTrue(Result.isFailure(result));
+      if (Result.isFailure(result)) {
+        assert.equal(result.failure._tag, "TeamStoreEventConflictError");
+      }
+    }),
+  );
+});
+
+it.effect("B11 遗留只读直投递不因缺失任务而关闭失败", () => {
+  const state = makeFakeState();
+  const provide = makeProvide(state);
+  return provide(
+    Effect.gen(function* () {
+      const store = yield* TeamStore.TeamStore;
+      const sql = yield* SqlClient.SqlClient;
+      const recovery = yield* Recovery.Recovery;
+      yield* store.reserve({
+        scope: SCOPE,
+        message: "task:direct:abc123",
+        text: "hi?",
+        member: "m1",
+        attempt: 1,
+        thread: memberThreadId(TEST_WORKSPACE, "r", "m1"),
+        command: sendCommandId(TEST_WORKSPACE, "r", "task:direct:abc123", "m1", 1),
+        projectId: TEST_PROJECT,
+        modelSelection: TEST_MODEL,
+        createdBy,
+        creationSource,
+      });
+      const rows = yield* sql<{ readonly body: string }>`
+        SELECT body FROM yc_event WHERE workspace = ${SCOPE.workspace} AND room = ${SCOPE.room} AND id = 'task:direct:abc123'`;
+      const legacy = JSON.parse(rows[0]!.body) as Record<string, unknown>;
+      delete legacy.branch;
+      delete legacy.worktreePath;
+      delete legacy.toolOverrides;
+      yield* sql`
+        UPDATE yc_event SET body = ${JSON.stringify(legacy)}
+        WHERE workspace = ${SCOPE.workspace} AND room = ${SCOPE.room} AND id = 'task:direct:abc123'`;
+
+      const result = yield* recovery.recover(recoveryScope());
+      assert.equal(result.dispatched, 1);
+      assert.equal(result.uncertain, 0);
+      assert.equal(state.sendCalls, 1);
+    }),
+  );
+});
+
 it.effect("B11 重启重放在途投递不重复启动", () => {
   const state = makeFakeState();
   const provide = makeProvide(state);

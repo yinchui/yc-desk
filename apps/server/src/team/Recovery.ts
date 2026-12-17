@@ -339,9 +339,10 @@ const make = Effect.gen(function* () {
     message: string,
   ) {
     if (!message.startsWith("task:")) return false;
-    const task = yield* store
-      .readTask(scope, message.slice("task:".length))
-      .pipe(Effect.orElseSucceed(() => undefined));
+    const taskId = message.slice("task:".length);
+    // Direct deliveries (task:direct:<hash>) are read-only by construction and have no yc_task row.
+    if (taskId.startsWith("direct:")) return false;
+    const task = yield* store.readTask(scope, taskId).pipe(Effect.orElseSucceed(() => undefined));
     // A missing/corrupt task is treated as isolation-required: fail closed rather than dispatch.
     return task === undefined || task.files.some((claim) => claim.write);
   });

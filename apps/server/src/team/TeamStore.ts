@@ -17,7 +17,9 @@ import type { ThreadManagementSendInput } from "../orchestration-v2/ThreadManage
 import {
   buildSendInput,
   decodeDeliveryEvent,
+  deliveryEventsEquivalent,
   encodeDeliveryEvent,
+  type DeliveryEventBody,
   type DeliveryState,
 } from "./Delivery.ts";
 import { sortClaims, type Claim } from "./FileClaims.ts";
@@ -709,6 +711,41 @@ const make = Effect.gen(function* () {
     );
   });
 
+  /**
+   * Delivery-event idempotent post: replays a same-id delivery only when its body is semantically
+   * equal, treating legacy rows (missing branch/worktree/tool metadata) as equivalent to a fresh
+   * reservation that writes `branch: null`/`worktreePath: null`. A genuine difference still conflicts.
+   */
+  const postDeliveryEvent = Effect.fn("TeamStore.postDeliveryEvent")(function* (
+    scope: TeamScope,
+    id: string,
+    body: DeliveryEventBody,
+  ) {
+    const encoded = encodeDeliveryEvent(body);
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const existing = yield* sql<{ readonly body: string }>`
+          SELECT body FROM yc_event
+          WHERE workspace = ${scope.workspace} AND room = ${scope.room} AND id = ${id}`;
+        if (existing.length > 0) {
+          if (existing[0]!.body === encoded) return;
+          const decoded = decodeDeliveryEvent(existing[0]!.body);
+          // Leave the legacy stored body untouched on a semantic match (append-only event log).
+          if (decoded !== null && deliveryEventsEquivalent(decoded, body)) return;
+          return yield* new TeamStoreEventConflictError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+          });
+        }
+        yield* sql`
+          INSERT INTO yc_event (workspace, room, id, body)
+          VALUES (${scope.workspace}, ${scope.room}, ${id}, ${encoded})
+          ON CONFLICT(workspace, room, id) DO NOTHING`;
+      }),
+    );
+  });
+
   const reserve = Effect.fn("TeamStore.reserve")(function* (input: ReserveDeliveryInput) {
     return yield* sql.withTransaction(
       Effect.gen(function* () {
@@ -721,22 +758,18 @@ const make = Effect.gen(function* () {
           input.command,
         );
         const binding = yield* bindThread(input.scope, input.member, input.thread);
-        yield* postEvent(
-          input.scope,
-          input.message,
-          encodeDeliveryEvent({
-            type: "delivery",
-            message: input.message,
-            text: input.text,
-            projectId: input.projectId,
-            modelSelection: input.modelSelection,
-            createdBy: input.createdBy,
-            creationSource: input.creationSource,
-            branch: input.branch ?? null,
-            worktreePath: input.worktreePath ?? null,
-            ...(input.toolOverrides === undefined ? {} : { toolOverrides: input.toolOverrides }),
-          }),
-        );
+        yield* postDeliveryEvent(input.scope, input.message, {
+          type: "delivery",
+          message: input.message,
+          text: input.text,
+          projectId: input.projectId,
+          modelSelection: input.modelSelection,
+          createdBy: input.createdBy,
+          creationSource: input.creationSource,
+          branch: input.branch ?? null,
+          worktreePath: input.worktreePath ?? null,
+          ...(input.toolOverrides === undefined ? {} : { toolOverrides: input.toolOverrides }),
+        });
         return { reserved, binding };
       }),
     );
@@ -1249,22 +1282,18 @@ const make = Effect.gen(function* () {
           input.command,
         );
         const binding = yield* bindThread(input.scope, input.member, input.thread);
-        yield* postEvent(
-          input.scope,
-          input.message,
-          encodeDeliveryEvent({
-            type: "delivery",
-            message: input.message,
-            text: input.text,
-            projectId: input.projectId,
-            modelSelection: input.modelSelection,
-            createdBy: input.createdBy,
-            creationSource: input.creationSource,
-            branch: input.branch ?? null,
-            worktreePath: input.worktreePath ?? null,
-            ...(input.toolOverrides === undefined ? {} : { toolOverrides: input.toolOverrides }),
-          }),
-        );
+        yield* postDeliveryEvent(input.scope, input.message, {
+          type: "delivery",
+          message: input.message,
+          text: input.text,
+          projectId: input.projectId,
+          modelSelection: input.modelSelection,
+          createdBy: input.createdBy,
+          creationSource: input.creationSource,
+          branch: input.branch ?? null,
+          worktreePath: input.worktreePath ?? null,
+          ...(input.toolOverrides === undefined ? {} : { toolOverrides: input.toolOverrides }),
+        });
         return { task: claimed, reserved, binding };
       }),
     );
