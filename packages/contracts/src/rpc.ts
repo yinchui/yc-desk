@@ -66,6 +66,8 @@ import { SecretReference } from "./secretReference.ts";
 import {
   DeskCommand,
   DeskCursor,
+  DeskDiscussInput,
+  DeskDiscussResult,
   DeskError,
   DeskEvent,
   DeskReceipt,
@@ -800,6 +802,7 @@ export const WS_METHODS = {
   deskCommand: "desk.command",
   deskSubscribe: "desk.subscribe",
   deskSetup: "desk.setup",
+  deskDiscuss: "desk.discuss",
 } as const;
 
 const WsServerUpsertKeybindingRpc = Rpc.make(WS_METHODS.serverUpsertKeybinding, {
@@ -2722,6 +2725,12 @@ export const WsDeskSetupRpc = Rpc.make(WS_METHODS.deskSetup, {
   error: Schema.Union([DeskError, EnvironmentAuthorizationError]),
 });
 
+export const WsDeskDiscussRpc = Rpc.make(WS_METHODS.deskDiscuss, {
+  payload: DeskDiscussInput,
+  success: DeskDiscussResult,
+  error: Schema.Union([DeskError, EnvironmentAuthorizationError]),
+});
+
 export class RpcScopeAuthorization extends RpcMiddleware.Service<RpcScopeAuthorization>()(
   "t3/contracts/RpcScopeAuthorization",
   { error: EnvironmentAuthorizationError },
@@ -2982,6 +2991,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsDeskCommandRpc,
   WsDeskSubscribeRpc,
   WsDeskSetupRpc,
+  WsDeskDiscussRpc,
   WsOrchestrationV2DispatchCommandRpc,
   WsOrchestrationV2GetWorkflowScriptRpc,
   WsOrchestrationV2GetNativeChildWorkRpc,

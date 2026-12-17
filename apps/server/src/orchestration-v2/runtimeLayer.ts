@@ -75,6 +75,7 @@ import * as TeamRelay from "../team/TeamRelay.ts";
 import * as TeamRouterSession from "../team/RouterSession.ts";
 import * as TeamScheduler from "../team/Scheduler.ts";
 import * as TeamService from "../team/TeamService.ts";
+import * as TeamAdvisorSession from "../team/AdvisorSession.ts";
 import * as TeamStore from "../team/TeamStore.ts";
 import * as TeamThreadBridge from "../team/ThreadBridge.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
@@ -332,6 +333,9 @@ export const layerTeam = TeamService.layer.pipe(
       layerTeamStoreProvided,
       layerTeamThreadBridgeProvided,
       TeamRouterSession.layer.pipe(Layer.provide(layerThreadManagementProvided)),
+      TeamAdvisorSession.layer.pipe(
+        Layer.provide(Layer.mergeAll(layerTeamThreadBridgeProvided, layerThreadManagementProvided)),
+      ),
       TeamScheduler.layer.pipe(
         Layer.provide(
           Layer.mergeAll(

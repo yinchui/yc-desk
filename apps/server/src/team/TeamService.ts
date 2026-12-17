@@ -2,6 +2,8 @@ import {
   acceptScope,
   CommandId,
   decodeDeskActionBody,
+  type DeskDiscussInput,
+  type DeskDiscussResult,
   DeskRoster,
   DeskSetupSnapshot,
   DeskTaskSnapshot,
@@ -37,6 +39,7 @@ import * as Stream from "effect/Stream";
 import { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
 import { ProjectStoreV2 } from "../orchestration-v2/ProjectStore.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import * as AdvisorSession from "./AdvisorSession.ts";
 import { routerThreadId, workspaceKey } from "./Delivery.ts";
 import { sortClaims } from "./FileClaims.ts";
 import { listLocalCandidates } from "./LocalProvider.ts";
@@ -77,6 +80,11 @@ export class TeamService extends Context.Service<
       input: DeskSetupQuery,
       context: DeskSessionContext,
     ) => Effect.Effect<DeskSetupSnapshot, DeskError>;
+    /** Read-only team-design discussion with one explicitly chosen local advisor. */
+    readonly discuss: (
+      input: DeskDiscussInput,
+      context: DeskSessionContext,
+    ) => Effect.Effect<DeskDiscussResult, DeskError>;
   }
 >()("t3/team/TeamService") {}
 
@@ -234,6 +242,7 @@ const make = Effect.gen(function* () {
   const recovery = yield* Recovery.Recovery;
   const policy = yield* PolicyStore.PolicyStore;
   const router = yield* RouterSession.RouterSession;
+  const advisor = yield* AdvisorSession.AdvisorSession;
   const relay = yield* TeamRelay.TeamRelay;
   const providers = yield* ProviderRegistry;
   const projects = yield* ProjectStoreV2;
@@ -1338,7 +1347,43 @@ const make = Effect.gen(function* () {
     }).pipe(Effect.mapError(toDeskError));
   });
 
-  return TeamService.of({ command, subscribe, setup });
+  const discuss = Effect.fn("TeamService.discuss")(function* (
+    input: DeskDiscussInput,
+    context: DeskSessionContext,
+  ) {
+    return yield* Effect.gen(function* () {
+      const environmentId = yield* identity.getEnvironmentId;
+      const projectId = ProjectId.make(input.projectId);
+      const workspace = workspaceKey(environmentId, projectId);
+      yield* verifyProject(projectId);
+      if (!acceptScope(context.local, context.allowed, workspace, workspace)) {
+        return yield* deskFailure(
+          "scope",
+          "The desk connection is not the identified local desktop with operate access for this workspace.",
+        );
+      }
+      if (input.room.trim() === "") {
+        return yield* deskFailure("body", "A room is required for advisor discussion.");
+      }
+      if (input.requestId.trim() === "") {
+        return yield* deskFailure("body", "A request id is required for advisor discussion.");
+      }
+      return yield* advisor.discuss({
+        environmentId,
+        workspace,
+        projectId,
+        room: input.room,
+        requestId: input.requestId,
+        advisor: input.advisor,
+        goal: input.goal,
+        message: input.message,
+        history: input.history,
+        draft: input.draft,
+      });
+    }).pipe(Effect.mapError(toDeskError));
+  });
+
+  return TeamService.of({ command, subscribe, setup, discuss });
 });
 
 export const layer = Layer.effect(TeamService, make);
@@ -1367,5 +1412,13 @@ export const deskSetup = (input: DeskSetupQuery, context: DeskSessionContext) =>
     Option.match(option, {
       onNone: () => deskFailure("unavailable", "Team services are not available on this server."),
       onSome: (service) => service.setup(input, context),
+    }),
+  );
+
+export const deskDiscuss = (input: DeskDiscussInput, context: DeskSessionContext) =>
+  Effect.flatMap(Effect.serviceOption(TeamService), (option) =>
+    Option.match(option, {
+      onNone: () => deskFailure("unavailable", "Team services are not available on this server."),
+      onSome: (service) => service.discuss(input, context),
     }),
   );

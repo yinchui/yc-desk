@@ -1,7 +1,9 @@
 import type {
+  DeskAdvisorTurn,
   DeskPolicySnapshot,
   DeskSetupSnapshot,
   DeskTaskSnapshot,
+  ModelSelection,
   Roster,
   ServerProvider,
   ServerProviderModel,
@@ -216,6 +218,24 @@ export function rosterFromDraft(draft: DeskRosterDraft): Roster {
       level: member.level,
     })),
     leader: draft.leader,
+  };
+}
+
+/** Converts an existing confirmed roster into the editable draft shape. */
+export function rosterDraftFromRoster(roster: Roster): DeskRosterDraft {
+  return {
+    members: roster.members.map((member) => ({
+      id: member.id,
+      name: member.name,
+      role: member.role,
+      prompt: member.prompt,
+      instance: member.instance,
+      model: member.model,
+      effort: member.effort ?? "",
+      tools: [...member.tools],
+      level: member.level,
+    })),
+    leader: roster.leader,
   };
 }
 
@@ -612,6 +632,28 @@ export type DeskCommandOutcome =
       readonly ok: false;
       readonly message: string;
       /** The DeskError code ("revision"/"pending"/…), null when the failure has no code. */
+      readonly code: string | null;
+    };
+
+/** One read-only advisor discussion turn; the server returns a reply and optional roster draft. */
+export type DeskDiscussRequest = {
+  readonly requestId: string;
+  readonly advisor: ModelSelection;
+  readonly goal: string;
+  readonly message: string;
+  readonly history: ReadonlyArray<DeskAdvisorTurn>;
+  readonly draft: Roster | null;
+};
+
+export type DeskDiscussOutcome =
+  | {
+      readonly ok: true;
+      readonly reply: string;
+      readonly roster: Roster | null;
+    }
+  | {
+      readonly ok: false;
+      readonly message: string;
       readonly code: string | null;
     };
 

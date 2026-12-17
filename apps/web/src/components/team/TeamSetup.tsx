@@ -2,6 +2,7 @@ import {
   ArrowLeftIcon,
   CircleAlertIcon,
   CircleCheckIcon,
+  SendIcon,
   PlusIcon,
   TrashIcon,
   TriangleAlertIcon,
@@ -9,7 +10,13 @@ import {
 import { useState, useRef } from "react";
 import { T, useGT } from "gt-react";
 
-import type { EnvironmentId, ProjectId, Roster } from "@t3tools/contracts";
+import type {
+  DeskAdvisorTurn,
+  EnvironmentId,
+  ModelSelection,
+  ProjectId,
+  Roster,
+} from "@t3tools/contracts";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/label";
@@ -26,11 +33,14 @@ import {
   modelEffortOptions,
   newDeskRequestId,
   rosterDraftProblem,
+  rosterDraftFromRoster,
   rosterFromDraft,
   type DeskCandidate,
   type DeskCandidateAvailability,
   type DeskCandidateDiagnostic,
   type DeskCommandOutcome,
+  type DeskDiscussOutcome,
+  type DeskDiscussRequest,
   type DeskRosterDraft,
   type DeskRosterDraftMember,
   type RosterDraftProblem,
@@ -60,6 +70,10 @@ export type TeamSetupProps = {
   readonly candidates: ReadonlyArray<DeskCandidate>;
   /** True while the environment config (and therefore the candidate list) is still loading. */
   readonly loading: boolean;
+  /** Existing confirmed roster when reconfiguring; prefills the editable draft. */
+  readonly initialRoster: Roster | null;
+  /** Read-only team-design discussion with one explicitly chosen local advisor. */
+  readonly discussAdvisor: (input: DeskDiscussRequest) => Promise<DeskDiscussOutcome>;
   readonly choose: (
     input: { readonly choice: "confirm"; readonly roster: Roster } | { readonly choice: "skip" },
   ) => Promise<DeskCommandOutcome>;
@@ -154,20 +168,47 @@ function levelLabel(level: number) {
 
 export default function TeamSetup(props: TeamSetupProps) {
   const gt = useGT();
-  const [view, setView] = useState<"entries" | "manual">("entries");
-  const [members, setMembers] = useState<ReadonlyArray<DeskRosterDraftMember>>([]);
-  const [leader, setLeader] = useState<string | null>(null);
+  const [view, setView] = useState<"entries" | "manual" | "discuss">("entries");
+  const initialDraft =
+    props.initialRoster === null ? null : rosterDraftFromRoster(props.initialRoster);
+  const [members, setMembers] = useState<ReadonlyArray<DeskRosterDraftMember>>(
+    initialDraft?.members ?? [],
+  );
+  const [leader, setLeader] = useState<string | null>(initialDraft?.leader ?? null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [draftSaved, setDraftSaved] = useState(false);
   // Synchronous in-flight latch: two Enter presses in one frame must not double-submit.
   const busyRef = useRef(false);
+  const [advisorInstance, setAdvisorInstance] = useState("");
+  const [advisorModel, setAdvisorModel] = useState("");
+  const [discussion, setDiscussion] = useState<
+    ReadonlyArray<DeskAdvisorTurn & { readonly id: string }>
+  >([]);
+  const [discussionMessage, setDiscussionMessage] = useState("");
+  const [discussionError, setDiscussionError] = useState<string | null>(null);
+  const [discussing, setDiscussing] = useState(false);
+  const discussBusyRef = useRef(false);
+  const discussRequestIdRef = useRef<string | null>(null);
 
   const readyInstances = new Set(
     props.candidates
       .filter((candidate) => candidate.availability === "ready")
       .map((candidate) => candidate.instanceId),
   );
+  const readyAdvisorCandidates = props.candidates.filter(
+    (candidate) => candidate.availability === "ready" && candidate.models.length > 0,
+  );
+  const selectedAdvisor =
+    readyAdvisorCandidates.find((candidate) => candidate.instanceId === advisorInstance) ??
+    readyAdvisorCandidates[0] ??
+    null;
+  const selectedAdvisorModel =
+    selectedAdvisor === null
+      ? null
+      : (selectedAdvisor.models.find((model) => model.slug === advisorModel) ??
+        selectedAdvisor.models[0] ??
+        null);
   const draft: DeskRosterDraft = { members, leader };
   const problem = rosterDraftProblem(draft, readyInstances);
   const parking = props.pendingParkState === "parking";
@@ -261,6 +302,58 @@ export default function TeamSetup(props: TeamSetupProps) {
     }
   };
 
+  const submitDiscussion = async () => {
+    const message = discussionMessage.trim();
+    if (
+      discussing ||
+      discussBusyRef.current ||
+      props.loading ||
+      selectedAdvisor === null ||
+      selectedAdvisorModel === null ||
+      message === ""
+    ) {
+      return;
+    }
+    discussBusyRef.current = true;
+    setDiscussing(true);
+    setDiscussionError(null);
+    const requestId = discussRequestIdRef.current ?? newDeskRequestId();
+    const previous = discussion;
+    const draftRoster =
+      rosterDraftProblem(draft, readyInstances) === null ? rosterFromDraft(draft) : null;
+    const outcome = await props.discussAdvisor({
+      requestId,
+      advisor: {
+        instanceId: selectedAdvisor.instanceId as ModelSelection["instanceId"],
+        model: selectedAdvisorModel.slug,
+      },
+      goal: props.pendingPrompt ?? props.projectTitle ?? "",
+      message,
+      history: previous.map(({ role, text }) => ({ role, text })),
+      draft: draftRoster,
+    });
+    discussBusyRef.current = false;
+    setDiscussing(false);
+    if (outcome.ok) {
+      setDiscussion([
+        ...previous,
+        { id: newDeskRequestId(), role: "user", text: message },
+        { id: newDeskRequestId(), role: "advisor", text: outcome.reply },
+      ]);
+      setDiscussionMessage("");
+      discussRequestIdRef.current = null;
+      if (outcome.roster !== null) {
+        const next = rosterDraftFromRoster(outcome.roster);
+        setMembers(next.members);
+        setLeader(next.leader);
+        setDraftSaved(false);
+      }
+    } else {
+      if (outcome.code === "pending") discussRequestIdRef.current = newDeskRequestId();
+      setDiscussionError(outcome.message);
+    }
+  };
+
   const errorRow =
     error === null ? null : (
       <p role="alert" className="flex items-start gap-2 text-sm text-destructive">
@@ -346,18 +439,26 @@ export default function TeamSetup(props: TeamSetupProps) {
             >
               <button
                 type="button"
-                aria-disabled="true"
-                className="flex cursor-not-allowed flex-col items-start gap-1 rounded-xl border border-border bg-card px-4 py-3 text-left opacity-70"
+                disabled={props.loading || readyAdvisorCandidates.length === 0}
+                onClick={() => setView("discuss")}
+                className="flex flex-col items-start gap-1 rounded-xl border border-border bg-card px-4 py-3 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-64"
               >
                 <span className="flex items-center gap-2 text-sm font-medium text-foreground">
                   <CircleAlertIcon className="size-4" aria-hidden="true" />
                   <T>Discuss with a local advisor</T>
                 </span>
                 <span className="text-sm text-muted-foreground">
-                  <T>
-                    Discussion needs a read-only local advisor thread, which is not available yet.
-                    Manual setup and skip stay available.
-                  </T>
+                  {readyAdvisorCandidates.length === 0 ? (
+                    <T>
+                      No ready local agent is available for discussion yet. Manual setup and skip
+                      stay available.
+                    </T>
+                  ) : (
+                    <T>
+                      Talk with a local agent to design roles and get a roster draft. It never runs
+                      your task or changes files.
+                    </T>
+                  )}
                 </span>
               </button>
               <button
@@ -400,7 +501,7 @@ export default function TeamSetup(props: TeamSetupProps) {
               ) : null}
             </div>
           </>
-        ) : (
+        ) : view === "manual" ? (
           <>
             <div className="flex items-center gap-2">
               <Button
@@ -692,6 +793,247 @@ export default function TeamSetup(props: TeamSetupProps) {
               </Button>
             </div>
           </>
+        ) : (
+          <div className="flex flex-col gap-4">
+            <div className="flex items-center gap-2">
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label={gt`Back to setup choices`}
+                disabled={discussing}
+                onClick={() => setView("entries")}
+              >
+                <ArrowLeftIcon className="size-4" />
+              </Button>
+              <h2 className="text-base font-semibold text-foreground">
+                <T>Discuss team roles with a local advisor</T>
+              </h2>
+            </div>
+            <p className="text-sm text-muted-foreground">
+              <T>
+                Discussion is read-only. The advisor only proposes a roster draft and never runs
+                your task or changes files. You can keep talking, then review and edit the draft
+                before confirming.
+              </T>
+            </p>
+            {readyAdvisorCandidates.length === 0 ? (
+              <div
+                role="alert"
+                className="flex flex-col gap-3 rounded-xl border border-border bg-card px-4 py-3"
+              >
+                <p className="flex items-start gap-2 text-sm text-muted-foreground">
+                  <TriangleAlertIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                  <T>
+                    No ready local agent is available for discussion yet. Manual setup and skip stay
+                    available.
+                  </T>
+                </p>
+                <div>
+                  <Button variant="outline" size="sm" onClick={() => setView("entries")}>
+                    <T>Back to setup choices</T>
+                  </Button>
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="flex flex-col gap-1.5">
+                  <Label>
+                    <T>Local advisor</T>
+                  </Label>
+                  <Select
+                    value={selectedAdvisor?.instanceId ?? ""}
+                    onValueChange={(value) => {
+                      if (value === null) return;
+                      setAdvisorInstance(value);
+                      setAdvisorModel("");
+                    }}
+                  >
+                    <SelectTrigger aria-label={gt`Local advisor`}>
+                      <SelectValue>
+                        {selectedAdvisor === null
+                          ? gt`No ready advisor`
+                          : (selectedAdvisor.name ?? selectedAdvisor.instanceId)}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      {readyAdvisorCandidates.map((candidate) => (
+                        <SelectItem key={candidate.instanceId} value={candidate.instanceId}>
+                          {candidate.name ?? candidate.instanceId}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <Label>
+                    <T>Advisor model</T>
+                  </Label>
+                  <Select
+                    value={selectedAdvisorModel?.slug ?? ""}
+                    onValueChange={(value) => {
+                      if (value !== null) setAdvisorModel(value);
+                    }}
+                  >
+                    <SelectTrigger aria-label={gt`Advisor model`}>
+                      <SelectValue>
+                        {selectedAdvisorModel?.name ?? selectedAdvisorModel?.slug ?? gt`No models`}
+                      </SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      {selectedAdvisor?.models.map((model) => (
+                        <SelectItem key={model.slug} value={model.slug}>
+                          {model.name}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </div>
+              </div>
+            )}
+
+            {discussion.length === 0 ? null : (
+              <ol
+                role="log"
+                aria-live="polite"
+                aria-label={gt`Advisor conversation`}
+                className="flex max-h-80 flex-col gap-2 overflow-y-auto rounded-xl border border-border bg-card p-3"
+              >
+                {discussion.map((turn) => (
+                  <li
+                    key={turn.id}
+                    className={
+                      turn.role === "user"
+                        ? "self-end rounded-lg bg-accent px-3 py-2 text-sm text-foreground"
+                        : "self-start rounded-lg bg-muted px-3 py-2 text-sm text-foreground"
+                    }
+                  >
+                    <p className="text-xs font-medium text-muted-foreground">
+                      {turn.role === "user" ? <T>You</T> : <T>Advisor</T>}
+                    </p>
+                    <p className="whitespace-pre-wrap break-words">{turn.text}</p>
+                  </li>
+                ))}
+              </ol>
+            )}
+
+            {members.length === 0 ? null : (
+              <div className="flex flex-col gap-2 rounded-xl border border-border bg-card px-4 py-3">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-sm font-medium text-foreground">
+                    <T>Roster draft</T>
+                  </p>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={discussing}
+                    onClick={() => setView("manual")}
+                  >
+                    <T>Review and edit draft</T>
+                  </Button>
+                </div>
+                <ul className="flex flex-col gap-1.5">
+                  {members.map((member) => {
+                    const candidate =
+                      props.candidates.find((entry) => entry.instanceId === member.instance) ??
+                      null;
+                    return (
+                      <li key={member.id} className="flex flex-col gap-0.5">
+                        <p className="text-sm text-foreground">
+                          {member.name.trim() === "" ? member.id : member.name}
+                          {leader === member.id ? (
+                            <span className="ml-2 text-xs text-muted-foreground">
+                              (<T>Leader</T>)
+                            </span>
+                          ) : null}
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          {member.role} <span aria-hidden="true">/</span>{" "}
+                          {candidate?.name ?? member.instance} <span aria-hidden="true">/</span>{" "}
+                          {member.model} <span aria-hidden="true">/</span> <T>Level</T>{" "}
+                          {member.level}
+                        </p>
+                      </li>
+                    );
+                  })}
+                </ul>
+                <p className="text-xs text-muted-foreground">
+                  <T>
+                    This is only a draft. Nothing runs until you review it and confirm the team.
+                  </T>
+                </p>
+              </div>
+            )}
+
+            {discussionError === null ? null : (
+              <p role="alert" className="flex items-start gap-2 text-sm text-destructive">
+                <CircleAlertIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                {discussionError}
+              </p>
+            )}
+
+            {readyAdvisorCandidates.length === 0 ? null : (
+              <form
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void submitDiscussion();
+                }}
+                className="flex flex-col gap-2"
+              >
+                <Label htmlFor="team-advisor-message">
+                  <T>Message the advisor</T>
+                </Label>
+                <Textarea
+                  id="team-advisor-message"
+                  value={discussionMessage}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setDiscussionMessage(value);
+                    if (value.trim() === "") {
+                      discussRequestIdRef.current = null;
+                    } else if (discussRequestIdRef.current === null) {
+                      discussRequestIdRef.current = newDeskRequestId();
+                    }
+                  }}
+                  onKeyDown={(event) => {
+                    if (
+                      event.key === "Enter" &&
+                      !event.shiftKey &&
+                      !event.nativeEvent.isComposing
+                    ) {
+                      event.preventDefault();
+                      void submitDiscussion();
+                    }
+                  }}
+                  rows={3}
+                  disabled={discussing || props.loading}
+                  placeholder={gt`Describe the roles you need, or ask the advisor to adjust the draft.`}
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    onClick={props.onCancel}
+                    disabled={busy || discussing}
+                  >
+                    <T>Cancel</T>
+                  </Button>
+                  <Button
+                    type="submit"
+                    disabled={
+                      discussing ||
+                      props.loading ||
+                      selectedAdvisor === null ||
+                      selectedAdvisorModel === null ||
+                      discussionMessage.trim() === ""
+                    }
+                  >
+                    <SendIcon className="size-4" aria-hidden="true" />
+                    {discussing ? <T>Asking advisor...</T> : <T>Ask advisor</T>}
+                  </Button>
+                </div>
+              </form>
+            )}
+          </div>
         )}
         {view === "manual" ? null : errorRow}
       </div>

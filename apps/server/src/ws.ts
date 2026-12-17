@@ -3219,6 +3219,12 @@ export const layerWsRpc = (
             local: currentSession.subject === "desktop-bootstrap",
             allowed: currentSession.scopes.includes(AuthOrchestrationReadScope),
           }),
+        [WS_METHODS.deskDiscuss]: (input) =>
+          TeamService.deskDiscuss(input, {
+            sessionId: currentSession.sessionId,
+            local: currentSession.subject === "desktop-bootstrap",
+            allowed: currentSession.scopes.includes(AuthOrchestrationOperateScope),
+          }),
         [WS_METHODS.scheduledTasksSubscribe]: (_input) =>
           scheduledTasks.subscribeList().pipe(Stream.map(withVisibleWebhookUrls)),
         [WS_METHODS.scheduledTasksUpsert]: (input) => scheduledTasks.upsert(input),

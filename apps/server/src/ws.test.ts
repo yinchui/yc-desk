@@ -46,6 +46,7 @@ import {
   RunId,
   WS_METHODS,
   WsDeskCommandRpc,
+  WsDeskDiscussRpc,
   WsDeskSetupRpc,
   WsDeskSubscribeRpc,
   WsRpcGroup,
@@ -245,6 +246,7 @@ import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ProjectEnrichment from "./project/ProjectEnrichmentService.ts";
 import * as ProjectService from "./project/ProjectService.ts";
 import * as TeamFileLeaseStore from "./team/FileLeaseStore.ts";
+import * as TeamAdvisorSession from "./team/AdvisorSession.ts";
 import * as DeskWorktreeProvisioner from "./team/DeskWorktreeProvisioner.ts";
 import * as TeamPolicyStore from "./team/PolicyStore.ts";
 import * as TeamRecovery from "./team/Recovery.ts";
@@ -7054,9 +7056,12 @@ it.effect("vcs.refreshStatus omits the full status payload when omitResult is tr
 
 // ── C12: local desk RPC, team service, event replay ──────────────────────────
 
-const deskRpcs = RpcGroup.make(WsDeskCommandRpc, WsDeskSubscribeRpc, WsDeskSetupRpc).middleware(
-  RpcScopeAuthorization,
-);
+const deskRpcs = RpcGroup.make(
+  WsDeskCommandRpc,
+  WsDeskSubscribeRpc,
+  WsDeskSetupRpc,
+  WsDeskDiscussRpc,
+).middleware(RpcScopeAuthorization);
 
 const DESK_ENV = EnvironmentId.make("desk-env");
 const DESK_PROJECT = ProjectId.make("desk-project");
@@ -7209,6 +7214,7 @@ const makeDeskTeamStack = (
   options: {
     readonly provisioner?: TeamScheduler.DeskIsolationProvisioner["Service"];
     readonly router?: TeamRouterSession.RouterSession["Service"];
+    readonly advisor?: TeamAdvisorSession.AdvisorSession["Service"];
   } = {},
 ) => {
   const storeLayer = TeamStore.layer;
@@ -7250,6 +7256,14 @@ const makeDeskTeamStack = (
     options.router !== undefined
       ? Layer.succeed(TeamRouterSession.RouterSession, options.router)
       : TeamRouterSession.layer.pipe(Layer.provide(tmLayer));
+  const advisorLayer =
+    options.advisor !== undefined
+      ? Layer.succeed(TeamAdvisorSession.AdvisorSession, options.advisor)
+      : TeamAdvisorSession.layer.pipe(
+          Layer.provide(tmLayer),
+          Layer.provide(bridgeLayer),
+          Layer.provide(identityLayer),
+        );
   const relayLayer = TeamRelay.layer.pipe(
     Layer.provideMerge(storeLayer),
     Layer.provideMerge(bridgeLayer),
@@ -7263,6 +7277,7 @@ const makeDeskTeamStack = (
     Layer.provideMerge(policyLayer),
     Layer.provideMerge(routerLayer),
     Layer.provideMerge(relayLayer),
+    Layer.provideMerge(advisorLayer),
     Layer.provide(identityLayer),
     Layer.provide(projectsLayer),
     Layer.provide(deskSchedulerRuntimeFailClosed),
@@ -7282,6 +7297,7 @@ const makeDeskClient = Effect.fn("test.makeDeskClient")(function* (options: {
   readonly state: DeskFakeState;
   readonly provisioner?: TeamScheduler.DeskIsolationProvisioner["Service"];
   readonly router?: TeamRouterSession.RouterSession["Service"];
+  readonly advisor?: TeamAdvisorSession.AdvisorSession["Service"];
 }) {
   const sql = yield* SqlClient.SqlClient;
   const services = Layer.mergeAll(
@@ -7289,6 +7305,7 @@ const makeDeskClient = Effect.fn("test.makeDeskClient")(function* (options: {
     makeDeskTeamStack(options.state, options.projects, {
       ...(options.provisioner === undefined ? {} : { provisioner: options.provisioner }),
       ...(options.router === undefined ? {} : { router: options.router }),
+      ...(options.advisor === undefined ? {} : { advisor: options.advisor }),
     }).pipe(Layer.provide(Layer.succeed(SqlClient.SqlClient, sql))),
     Layer.succeed(SqlClient.SqlClient, sql),
     Layer.mock(ExternalLauncher.ExternalLauncher)({}),
@@ -9117,4 +9134,77 @@ it.effect("C12 隔离供给幂等复用且分支名安全", () =>
       assert.isFalse(first!.branch.includes("/a"));
     }).pipe(Effect.provide(stack));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory), Effect.scoped),
+);
+
+it.effect("YC Desk 讨论 RPC 仅本地桌面 operate 权限可调用并由服务端派生工作区", () =>
+  Effect.gen(function* () {
+    const calls: TeamAdvisorSession.AdvisorRequest[] = [];
+    const roster = {
+      members: [
+        {
+          id: "m1",
+          name: "Advisor",
+          role: "Planner",
+          prompt: "Plan the work.",
+          instance: DESK_INSTANCE,
+          model: "desk-model",
+          tools: [] as readonly string[],
+          level: 1,
+        },
+      ],
+      leader: "m1",
+    };
+    const advisor = {
+      discuss: (input: TeamAdvisorSession.AdvisorRequest) =>
+        Effect.sync(() => {
+          calls.push(input);
+          return { reply: "Suggested roles", roster };
+        }),
+    } as unknown as TeamAdvisorSession.AdvisorSession["Service"];
+    const payload = {
+      projectId: DESK_PROJECT,
+      room: DESK_ROOM,
+      requestId: "disc-1",
+      advisor: { instanceId: ProviderInstanceId.make(DESK_INSTANCE), model: "desk-model" },
+      goal: "Goal",
+      message: "Discuss roles",
+      history: [],
+      draft: null,
+    };
+    const client = yield* makeDeskClient({
+      ...localDeskOptions,
+      state: makeDeskFakeState(),
+      advisor,
+    });
+    const result = yield* client[WS_METHODS.deskDiscuss](payload);
+    assert.strictEqual(result.reply, "Suggested roles");
+    assert.deepStrictEqual(result.roster, roster);
+    assert.strictEqual(calls.length, 1);
+    assert.strictEqual(calls[0]?.workspace, workspaceKey(DESK_ENV, DESK_PROJECT));
+    assert.strictEqual(calls[0]?.environmentId, DESK_ENV);
+    assert.strictEqual(calls[0]?.projectId, DESK_PROJECT);
+    assert.strictEqual(calls[0]?.room, DESK_ROOM);
+
+    const readOnly = yield* makeDeskClient({
+      ...localDeskOptions,
+      scopes: [AuthOrchestrationReadScope],
+      state: makeDeskFakeState(),
+      advisor,
+    });
+    const denied = yield* readOnly[WS_METHODS.deskDiscuss](payload).pipe(Effect.flip);
+    assert.strictEqual(
+      (denied as { readonly _tag?: string })._tag,
+      "EnvironmentAuthorizationError",
+    );
+
+    const remote = yield* makeDeskClient({
+      ...localDeskOptions,
+      subject: "one-time-token",
+      state: makeDeskFakeState(),
+      advisor,
+    });
+    const remoteDenied = yield* remote[WS_METHODS.deskDiscuss](payload).pipe(Effect.flip);
+    assert.strictEqual((remoteDenied as { readonly code?: string }).code, "scope");
+    assert.strictEqual(calls.length, 1);
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
 );

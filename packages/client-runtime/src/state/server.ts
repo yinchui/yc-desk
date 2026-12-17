@@ -2705,5 +2705,15 @@ export function createServerEnvironmentAtoms<R, E>(
           JSON.stringify([environmentId, input.projectId, input.room, input.requestId]),
       },
     }),
+    // Read-only advisor discussion: one request per lane is retried idempotently by requestId.
+    deskDiscuss: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:desk:discuss",
+      tag: WS_METHODS.deskDiscuss,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.projectId, input.room, input.requestId]),
+      },
+    }),
   };
 }

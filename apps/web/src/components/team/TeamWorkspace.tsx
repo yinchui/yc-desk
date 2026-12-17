@@ -23,6 +23,8 @@ import {
   type DeskCandidate,
   type DeskCandidateAvailability,
   type DeskCommandOutcome,
+  type DeskDiscussOutcome,
+  type DeskDiscussRequest,
   type TeamWorkspaceRecord,
 } from "./SetupView";
 import TeamConversation from "./TeamConversation";
@@ -57,6 +59,8 @@ export type TeamWorkspaceProps = {
     input: { readonly choice: "confirm"; readonly roster: Roster } | { readonly choice: "skip" },
   ) => Promise<DeskCommandOutcome>;
   readonly deskSaveDraft: (draft: string) => Promise<DeskCommandOutcome>;
+  /** Read-only team-design discussion with one explicitly chosen local advisor. */
+  readonly discussAdvisor: (input: DeskDiscussRequest) => Promise<DeskDiscussOutcome>;
   readonly onTeamConfirmed: (roster: Roster, revision: number) => void;
   readonly onTeamSkipped: (revision: number) => void;
   /** Re-runs the failed park post with the same requestId. */
@@ -271,6 +275,8 @@ export default function TeamWorkspace(props: TeamWorkspaceProps) {
             loading={props.loading}
             choose={props.deskChoose}
             saveDraft={props.deskSaveDraft}
+            initialRoster={record.roster}
+            discussAdvisor={props.discussAdvisor}
             onConfirmed={props.onTeamConfirmed}
             onSkipped={props.onTeamSkipped}
             onCancel={props.onCancelSetup}

@@ -159,6 +159,36 @@ export const DeskSetupSnapshot = Schema.Struct({
 });
 export type DeskSetupSnapshot = typeof DeskSetupSnapshot.Type;
 
+/** One previous turn in the local-advisor team-design discussion. */
+export const DeskAdvisorTurn = Schema.Struct({
+  role: Schema.Literals(["user", "advisor"]),
+  text: Schema.String,
+});
+export type DeskAdvisorTurn = typeof DeskAdvisorTurn.Type;
+
+/**
+ * Read-only team-design discussion: the user talks with one explicitly chosen local
+ * advisor about the pending goal and the local candidates. The advisor only proposes a
+ * roster draft; it never receives the original task's execution authority.
+ */
+export const DeskDiscussInput = Schema.Struct({
+  projectId: Schema.String,
+  room: Schema.String,
+  requestId: Schema.String,
+  advisor: ModelSelection,
+  goal: Schema.String,
+  message: Schema.String,
+  history: Schema.Array(DeskAdvisorTurn),
+  draft: Schema.NullOr(DeskRoster),
+});
+export type DeskDiscussInput = typeof DeskDiscussInput.Type;
+
+export const DeskDiscussResult = Schema.Struct({
+  reply: Schema.String,
+  roster: Schema.NullOr(DeskRoster),
+});
+export type DeskDiscussResult = typeof DeskDiscussResult.Type;
+
 /** draft: targets, candidate instance ids, the draft, and a discussion flag.
  *  A discussion session never receives the original task's execution authority. */
 export const DeskDraftBody = Schema.Struct({

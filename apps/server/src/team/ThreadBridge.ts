@@ -28,6 +28,8 @@ import {
   type ThreadManagementSendInput,
 } from "../orchestration-v2/ThreadManagementService.ts";
 import {
+  advisorCreateCommandId,
+  advisorThreadId,
   createThreadCommandId,
   memberThreadId,
   routerCreateCommandId,
@@ -69,6 +71,7 @@ const WORKTREE_COMMITTED_NOTICE =
 
 const memberThreadTitle = (member: string): string => `YC Desk ${member}`;
 const routerThreadTitle = (room: string): string => `YC Desk router ${room}`;
+const advisorThreadTitle = (room: string): string => `YC Desk advisor ${room}`;
 
 export type DeliverRequest = {
   readonly environmentId: EnvironmentId;
@@ -146,6 +149,7 @@ export class ThreadBridgeOwnershipError extends Schema.TaggedError<ThreadBridgeO
       "thread-deleted",
       "thread-binding-mismatch",
       "router-mode-mismatch",
+      "advisor-mode-mismatch",
     ]),
     environmentId: Schema.optional(EnvironmentId),
     threadId: Schema.optional(ThreadId),
@@ -168,6 +172,10 @@ export class ThreadBridge extends Context.Service<
   {
     readonly deliver: (request: DeliverRequest) => Effect.Effect<DeliverResult, ThreadBridgeError>;
     readonly ensureRouterThread: (
+      input: RouterThreadInput,
+    ) => Effect.Effect<RouterThreadResult, ThreadBridgeError>;
+    /** Creates or verifies the independent read-only team-design advisor thread. */
+    readonly ensureAdvisorThread: (
       input: RouterThreadInput,
     ) => Effect.Effect<RouterThreadResult, ThreadBridgeError>;
     /** Stops a member's task run with the recorded ids, after verifying scope ownership. */
@@ -479,6 +487,69 @@ const make = Effect.gen(function* () {
     return { threadId, commandId } satisfies RouterThreadResult;
   });
 
+  const ensureAdvisorThread = Effect.fn("ThreadBridge.ensureAdvisorThread")(function* (
+    input: RouterThreadInput,
+  ) {
+    yield* verifyScope({
+      workspace: input.workspace,
+      environmentId: input.environmentId,
+      projectId: input.projectId,
+    });
+
+    const threadId = advisorThreadId(
+      input.workspace,
+      input.room,
+      input.modelSelection.instanceId,
+      input.modelSelection.model,
+    );
+    const commandId = advisorCreateCommandId(
+      input.workspace,
+      input.room,
+      input.modelSelection.instanceId,
+      input.modelSelection.model,
+    );
+    if (!(yield* tm.hasReceipt(commandId))) {
+      const existing = yield* tm
+        .getThreadRecords(threadId, [])
+        .pipe(Effect.orElseSucceed(() => null));
+      if (existing === null) {
+        // Independent read-only advisor thread: plan + approval-required, no worktree or
+        // branch, never the original task's execution authority. T3 has no per-send no-tools
+        // switch, so this verified mode is the read-only contract (same as the router thread).
+        yield* tm.dispatch({
+          type: "thread.create",
+          createdBy: input.createdBy,
+          creationSource: input.creationSource,
+          commandId,
+          threadId,
+          projectId: input.projectId,
+          title: advisorThreadTitle(input.room),
+          modelSelection: input.modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "plan",
+          branch: null,
+          worktreePath: null,
+        });
+      }
+    }
+    const records = yield* tm.getThreadRecords(threadId, []).pipe(Effect.orElseSucceed(() => null));
+    if (
+      records === null ||
+      records.thread.projectId !== input.projectId ||
+      records.thread.deletedAt !== null ||
+      records.thread.interactionMode !== "plan" ||
+      records.thread.runtimeMode !== "approval-required"
+    ) {
+      return yield* new ThreadBridgeOwnershipError({
+        projectId: input.projectId,
+        environmentId: input.environmentId,
+        threadId,
+        reason: "advisor-mode-mismatch",
+      });
+    }
+    return { threadId, commandId } satisfies RouterThreadResult;
+  });
+
   const interrupt = Effect.fn("ThreadBridge.interrupt")(function* (input: InterruptRequest) {
     yield* verifyScope({
       workspace: input.scope.workspace,
@@ -520,7 +591,13 @@ const make = Effect.gen(function* () {
     return { receipt: true, status: run?.status ?? "missing" } satisfies DeliveryProbe;
   });
 
-  return ThreadBridge.of({ deliver, ensureRouterThread, interrupt, probeDelivery });
+  return ThreadBridge.of({
+    deliver,
+    ensureRouterThread,
+    ensureAdvisorThread,
+    interrupt,
+    probeDelivery,
+  });
 });
 
 export const layer = Layer.effect(ThreadBridge, make);

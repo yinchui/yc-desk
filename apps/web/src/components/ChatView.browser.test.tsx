@@ -5,6 +5,7 @@ import {
   ThreadId,
   WS_METHODS,
   type DeskCommand,
+  type DeskDiscussInput,
   type DeskEvent,
   type DeskSetupSnapshot,
 } from "@t3tools/contracts";
@@ -1090,12 +1091,12 @@ it("C13 第二版桌面外壳与首次组队：第一条消息暂存，取消不
   await insertText("C13 cancel request");
   await userEvent.keyboard("{Enter}");
 
-  // The setup surface offers the three entries; discussion is present but not operable
-  // (no safe read-only advisor yet), manual and skip are usable.
+  // The setup surface offers the three entries; discussion is available with the ready local
+  // candidate, and manual/skip remain available.
   await expect.element(page.getByText("YC Desk first-time team setup")).toBeVisible();
-  const discuss = page.getByText("Discuss with a local advisor");
+  const discuss = page.getByRole("button", { name: /Discuss with a local advisor/ });
   await expect.element(discuss).toBeVisible();
-  expect(discuss.element().closest("button")?.getAttribute("aria-disabled")).toBe("true");
+  expect((discuss.element() as HTMLButtonElement).disabled).toBe(false);
   await expect.element(page.getByText("Manual setup")).toBeVisible();
   await expect.element(page.getByText("Skip and stay single-player")).toBeVisible();
 
@@ -2265,4 +2266,132 @@ it("moves the member panel into a closable drawer on narrow screens with focus r
   await drawer.getByRole("button", { name: "Close team panel" }).click();
   await expect.element(page.getByRole("dialog", { name: "Team panel" })).not.toBeInTheDocument();
   await expect.element(page.getByRole("button", { name: "Show team panel" })).toHaveFocus();
+});
+
+it("YC Desk 组队讨论：选择本地顾问生成草案、继续讨论并转入手动确认", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  const discussCalls: DeskDiscussInput[] = [];
+  using _discuss = answerRpc(WS_METHODS.deskDiscuss, (input: DeskDiscussInput) => {
+    discussCalls.push(input);
+    if (discussCalls.length === 1) {
+      return Effect.succeed({
+        reply: "建议一位协调者和一位分析师。",
+        roster: {
+          members: [
+            {
+              id: "lead",
+              name: "Lead",
+              role: "Coordinator",
+              prompt: "Coordinate the team and review results.",
+              instance: "codex",
+              model: "gpt-5.4",
+              effort: "high",
+              tools: ["read"],
+              level: 2,
+            },
+            {
+              id: "analyst",
+              name: "Analyst",
+              role: "Data analyst",
+              prompt: "Inspect the measurements.",
+              instance: "codex",
+              model: "gpt-5.5",
+              tools: [],
+              level: 1,
+            },
+          ],
+          leader: "lead",
+        },
+      });
+    }
+    return Effect.succeed({
+      reply: "已更新为只保留协调者的草案。",
+      roster: {
+        members: [
+          {
+            id: "lead",
+            name: "Lead",
+            role: "Coordinator",
+            prompt: "Coordinate the team and review results.",
+            instance: "codex",
+            model: "gpt-5.4",
+            effort: "high",
+            tools: ["read"],
+            level: 2,
+          },
+        ],
+        leader: null,
+      },
+    });
+  });
+  await using _app = await renderDeskThread("thread-advisor-discussion");
+
+  // The first message is parked and opens setup; nothing is delivered yet.
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await insertText("Analyze the lab measurements and prepare the report.");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText("YC Desk first-time team setup")).toBeVisible();
+  await vi.waitFor(() =>
+    expect(deskCommands.some((command) => command.action === "post")).toBe(true),
+  );
+
+  // Enter the discussion mode: both advisor and model are explicit local selections.
+  await page.getByRole("button", { name: /Discuss with a local advisor/ }).click();
+  await expect.element(page.getByText("Discuss team roles with a local advisor")).toBeVisible();
+  await expect.element(page.getByLabelText("Local advisor")).toBeVisible();
+  await expect.element(page.getByLabelText("Advisor model")).toBeVisible();
+
+  const box = page.getByLabelText("Message the advisor");
+  await userEvent.click(box);
+  await insertText("Please propose roles");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(discussCalls).toHaveLength(1));
+  expect(discussCalls[0]!.advisor).toEqual({ instanceId: "codex", model: "gpt-5.4" });
+  expect(discussCalls[0]!.goal).toBe("Analyze the lab measurements and prepare the report.");
+  expect(discussCalls[0]!.message).toBe("Please propose roles");
+  expect(discussCalls[0]!.history).toEqual([]);
+  expect(discussCalls[0]!.draft).toBeNull();
+  expect(typeof discussCalls[0]!.requestId).toBe("string");
+  // The advisor reply and proposed roster appear; no task/delivery command was sent.
+  await expect.element(page.getByText("建议一位协调者和一位分析师。")).toBeVisible();
+  await expect.element(page.getByText("Roster draft")).toBeVisible();
+  await expect.element(page.getByText("(Leader)")).toBeVisible();
+  await expect.element(page.getByText("Analyst", { exact: true })).toBeVisible();
+  expect(deskCommands.filter((command) => command.action === "choose")).toHaveLength(0);
+
+  // Continuing the conversation includes the prior turns and the current draft.
+  await userEvent.click(box);
+  await insertText("Only keep the lead");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(discussCalls).toHaveLength(2));
+  expect(discussCalls[1]!.history).toEqual([
+    { role: "user", text: "Please propose roles" },
+    { role: "advisor", text: "建议一位协调者和一位分析师。" },
+  ]);
+  expect(discussCalls[1]!.draft?.members.map((member) => member.id)).toEqual(["lead", "analyst"]);
+  expect(discussCalls[1]!.message).toBe("Only keep the lead");
+  await expect.element(page.getByText("已更新为只保留协调者的草案。")).toBeVisible();
+
+  // The edited draft opens in the manual form, defaults remain covered, and confirm sends
+  // the roster exactly once.
+  await page.getByRole("button", { name: "Review and edit draft" }).click();
+  await expect.element(page.getByText("Team members")).toBeVisible();
+  await expect.element(page.getByLabelText("Role")).toHaveValue("Coordinator");
+  await page.getByRole("button", { name: "Confirm team" }).click();
+  await vi.waitFor(() =>
+    expect(deskCommands.some((command) => command.action === "choose")).toBe(true),
+  );
+  const choose = deskCommands.find((command) => command.action === "choose");
+  const roster =
+    choose === undefined
+      ? undefined
+      : (
+          choose.body as {
+            readonly roster?: { readonly members: Array<{ readonly id: string }> };
+          }
+        ).roster;
+  expect(roster?.members.map((member) => member.id)).toEqual(["lead"]);
+  expect(deskCommands.filter((command) => command.action === "choose")).toHaveLength(1);
 });

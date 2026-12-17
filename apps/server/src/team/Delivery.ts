@@ -61,6 +61,48 @@ export const routerCreateCommandId = (workspace: string, room: string): CommandI
     ["command", "desk", "create-router", stablePart(workspace), stablePart(room)].join(":"),
   );
 
+/**
+ * The dedicated read-only advisor thread, one per workspace+room+advisor instance+model.
+ * Advisor discussions only propose roster drafts; they are independent from router and
+ * member threads and never receive the original task's execution authority.
+ */
+export const advisorThreadId = (
+  workspace: string,
+  room: string,
+  instance: string,
+  model: string,
+): ThreadId =>
+  ThreadId.make(
+    [
+      "thread",
+      "desk",
+      "advisor",
+      stablePart(workspace),
+      stablePart(room),
+      stablePart(instance),
+      stablePart(model),
+    ].join(":"),
+  );
+
+/** The advisor thread's `thread.create` command id, reserved in the create namespace. */
+export const advisorCreateCommandId = (
+  workspace: string,
+  room: string,
+  instance: string,
+  model: string,
+): CommandId =>
+  CommandId.make(
+    [
+      "command",
+      "desk",
+      "create-advisor",
+      stablePart(workspace),
+      stablePart(room),
+      stablePart(instance),
+      stablePart(model),
+    ].join(":"),
+  );
+
 /** The `message.dispatch` command id, reserved in the send namespace. */
 export const sendCommandId = (
   workspace: string,

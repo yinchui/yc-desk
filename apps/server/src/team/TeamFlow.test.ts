@@ -36,7 +36,14 @@ import {
   type ThreadManagementSendResult,
 } from "../orchestration-v2/ThreadManagementService.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
-import { createThreadCommandId, memberThreadId, sendCommandId, workspaceKey } from "./Delivery.ts";
+import * as AdvisorSession from "./AdvisorSession.ts";
+import {
+  advisorThreadId,
+  createThreadCommandId,
+  memberThreadId,
+  sendCommandId,
+  workspaceKey,
+} from "./Delivery.ts";
 import * as FileLeaseStore from "./FileLeaseStore.ts";
 import * as PolicyStore from "./PolicyStore.ts";
 import * as Recovery from "./Recovery.ts";
@@ -283,6 +290,10 @@ type FakeState = {
   startCalls: number;
   createCalls: number;
   sendError: unknown | null;
+  sendInputs: Array<Record<string, unknown>>;
+  advisorOutput: unknown | null;
+  advisorTimedOut: boolean;
+  advisorWaitInputs: Array<Record<string, unknown>>;
   readonly interruptCalls: ThreadManagementInterruptInput[];
   interruptMode: "requested" | "terminal" | "none";
   interruptError: unknown | null;
@@ -308,6 +319,10 @@ const makeFakeState = (): FakeState => ({
   interruptMode: "requested",
   interruptError: null,
   onSend: null,
+  sendInputs: [],
+  advisorOutput: null,
+  advisorTimedOut: false,
+  advisorWaitInputs: [],
 });
 
 class FakeThreadNotFound extends Schema.TaggedError<FakeThreadNotFound>()("FakeThreadNotFound", {
@@ -373,8 +388,10 @@ const makeFakeTm = (state: FakeState) => {
       readonly commandId: string;
       readonly threadId: string;
       readonly messageId: string;
+      readonly [key: string]: unknown;
     }) =>
       Effect.gen(function* () {
+        state.sendInputs.push(input);
         state.sendCalls += 1;
         if (state.sendError !== null) return yield* Effect.fail(state.sendError);
         // The adapter begins handling the request here: the provider event feeds the probe.
@@ -395,6 +412,29 @@ const makeFakeTm = (state: FakeState) => {
         return {
           run: { id: RunId.make(runId), status: "running" },
         } as unknown as ThreadManagementSendResult;
+      }),
+    waitForThread: (input: {
+      readonly projectId: string;
+      readonly threadId: string;
+      readonly runId?: string;
+      readonly timeoutMs: number;
+      readonly untilOutput?: boolean;
+    }) =>
+      Effect.sync(() => {
+        state.advisorWaitInputs.push(input);
+        const runId = input.runId ?? "run:unknown";
+        return {
+          threadId: input.threadId,
+          timedOut: state.advisorTimedOut,
+          run:
+            state.advisorOutput === null
+              ? { id: RunId.make(runId), status: "completed" }
+              : {
+                  id: RunId.make(runId),
+                  status: "completed",
+                  output: { value: state.advisorOutput },
+                },
+        } as unknown;
       }),
     getThreadRecords: (
       threadId: string,
@@ -493,6 +533,11 @@ const makeTeamStack = (state: FakeState, options: StackOptions = {}) => {
     Layer.provideMerge(bridgeLayer),
     Layer.provide(TeamRelay.defaultConfigLayer),
   );
+  const advisorLayer = AdvisorSession.layer.pipe(
+    Layer.provide(tmLayer),
+    Layer.provide(bridgeLayer),
+    Layer.provide(identityLayer),
+  );
   const base = TeamService.layer.pipe(
     Layer.provideMerge(storeLayer),
     Layer.provideMerge(bridgeLayer),
@@ -501,6 +546,7 @@ const makeTeamStack = (state: FakeState, options: StackOptions = {}) => {
     Layer.provideMerge(policyLayer),
     Layer.provideMerge(routerLayer),
     Layer.provideMerge(relayLayer),
+    Layer.provideMerge(advisorLayer),
     Layer.provide(identityLayer),
     Layer.provide(projectsLayer),
     Layer.provide(runtimeLayer),
@@ -616,6 +662,301 @@ it.effect("C16 两成员同实例任务真实并行：区间相交、双终态�
       }),
       sql,
     ).pipe(Effect.ensuring(Effect.sync(() => probe.release())));
+  }).pipe(Effect.provide(sqlite)),
+);
+
+// ── Local-advisor team-design discussion (read-only roster drafts) ────────────────────────
+
+it.effect("YC Desk 讨论顾问只生成草案：独立只读线程、规范化 Roster、可继续讨论且不执行原任务", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const sql = yield* SqlClient.SqlClient;
+    const state = makeFakeState();
+    state.advisorOutput = {
+      reply: "建议一名协调者和一名分析师。",
+      leader: "lead",
+      members: [
+        {
+          id: "lead",
+          name: "Lead",
+          role: "Coordinator",
+          prompt: "Coordinate the team.",
+          instance: TEST_INSTANCE,
+          model: "test-model",
+          effort: "high",
+          tools: ["read", " read ", ""],
+          level: 2,
+        },
+        {
+          id: "analyst",
+          name: "Analyst",
+          role: "Data analyst",
+          prompt: "Inspect the data.",
+          instance: TEST_INSTANCE,
+          model: "not-a-real-model",
+          effort: "",
+          tools: [],
+          level: 1,
+        },
+        {
+          id: "ghost",
+          name: "Ghost",
+          role: "Unknown agent",
+          prompt: "Should be dropped.",
+          instance: "unknown-instance",
+          model: "test-model",
+          effort: "",
+          tools: [],
+          level: 1,
+        },
+      ],
+    };
+    return yield* withStack(
+      state,
+      undefined,
+      Effect.gen(function* () {
+        const service = yield* TeamService.TeamService;
+        const first = yield* service.discuss(
+          {
+            projectId: TEST_PROJECT,
+            room: ROOM,
+            requestId: "advisor-turn-1",
+            advisor: TEST_MODEL,
+            goal: "Analyze the lab measurements and prepare the report.",
+            message: "Please propose the roles and division of work.",
+            history: [],
+            draft: null,
+          },
+          DESK_CTX,
+        );
+        assert.strictEqual(first.reply, "建议一名协调者和一名分析师。");
+        assert.deepStrictEqual(
+          first.roster?.members.map((member) => member.id),
+          ["lead", "analyst"],
+        );
+        // The hallucinated model falls back to the candidate's real model; unknown instances
+        // are dropped, tools are trimmed/deduped, and the leader stays valid.
+        assert.strictEqual(first.roster?.members[1]?.model, "test-model");
+        assert.deepStrictEqual(first.roster?.members[0]?.tools, ["read"]);
+        assert.strictEqual(first.roster?.leader, "lead");
+        assert.strictEqual(state.sendCalls, 1);
+        assert.strictEqual(state.threadCreates.length, 1);
+        assert.strictEqual(state.threadCreates[0]!.branch, null);
+        assert.strictEqual(state.threadCreates[0]!.worktreePath, null);
+        const send = state.sendInputs[0]!;
+        assert.strictEqual(send["freshContext"], true);
+        assert.deepStrictEqual(send["modelSelection"], TEST_MODEL);
+        assert.deepStrictEqual(send["attachments"], []);
+        assert.isDefined(send["outputSchema"]);
+        const prompt = String(send["text"]);
+        assert.include(prompt, "Analyze the lab measurements and prepare the report.");
+        assert.include(prompt, "Please propose the roles and division of work.");
+        assert.include(prompt, TEST_INSTANCE);
+        assert.include(prompt, "must not execute the task");
+        const advisorId = advisorThreadId(TEST_WORKSPACE, ROOM, TEST_INSTANCE, "test-model");
+        const advisorThread = state.threads.get(advisorId);
+        assert.isDefined(advisorThread);
+        assert.strictEqual(advisorThread?.interactionMode, "plan");
+        assert.strictEqual(advisorThread?.runtimeMode, "approval-required");
+        // No task, request, delivery or event was created: discussion only proposes a draft.
+        const counts = yield* sql<{
+          readonly tasks: number;
+          readonly requests: number;
+          readonly deliveries: number;
+          readonly events: number;
+        }>`SELECT
+          (SELECT COUNT(*) FROM yc_task) AS tasks,
+          (SELECT COUNT(*) FROM yc_request) AS requests,
+          (SELECT COUNT(*) FROM yc_delivery) AS deliveries,
+          (SELECT COUNT(*) FROM yc_event) AS events`;
+        assert.deepStrictEqual(counts[0], { tasks: 0, requests: 0, deliveries: 0, events: 0 });
+
+        // Continuing the conversation reuses the independent thread, includes the prior
+        // exchange and current draft, and can return a refined draft.
+        state.advisorOutput = {
+          reply: "Updated draft with clearer responsibilities.",
+          leader: "lead",
+          members: [
+            {
+              id: "lead",
+              name: "Lead",
+              role: "Coordinator",
+              prompt: "Coordinate and review.",
+              instance: TEST_INSTANCE,
+              model: "test-model",
+              effort: "",
+              tools: [],
+              level: 2,
+            },
+          ],
+        };
+        const second = yield* service.discuss(
+          {
+            projectId: TEST_PROJECT,
+            room: ROOM,
+            requestId: "advisor-turn-2",
+            advisor: TEST_MODEL,
+            goal: "Analyze the lab measurements and prepare the report.",
+            message: "Make the lead responsible for review too.",
+            history: [
+              { role: "user", text: "Please propose the roles and division of work." },
+              { role: "advisor", text: first.reply },
+            ],
+            draft: first.roster,
+          },
+          DESK_CTX,
+        );
+        assert.strictEqual(second.reply, "Updated draft with clearer responsibilities.");
+        assert.strictEqual(second.roster?.members.length, 1);
+        assert.strictEqual(second.roster?.members[0]?.prompt, "Coordinate and review.");
+        assert.strictEqual(state.sendCalls, 2);
+        assert.strictEqual(state.threadCreates.length, 1);
+        const prompt2 = String(state.sendInputs[1]!["text"]);
+        assert.include(prompt2, "Conversation so far:");
+        assert.include(prompt2, first.reply);
+        assert.include(prompt2, "Make the lead responsible for review too.");
+        assert.include(prompt2, '"leader":"lead"');
+        assert.strictEqual(state.advisorWaitInputs.length, 2);
+        assert.strictEqual(state.advisorWaitInputs[0]!["untilOutput"], true);
+      }),
+      sql,
+    );
+  }).pipe(Effect.provide(sqlite)),
+);
+
+it.effect("YC Desk 讨论顾问拒绝未就绪顾问与未知模型，不创建线程也不发送", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const sql = yield* SqlClient.SqlClient;
+    const state = makeFakeState();
+    state.advisorOutput = { reply: "unused", leader: "", members: [] };
+    return yield* withStack(
+      state,
+      undefined,
+      Effect.gen(function* () {
+        const service = yield* TeamService.TeamService;
+        const base = {
+          projectId: TEST_PROJECT,
+          room: ROOM,
+          requestId: "advisor-bad-1",
+          goal: "Goal",
+          message: "Hello",
+          history: [],
+          draft: null,
+        } as const;
+        const unknownInstance = yield* service
+          .discuss(
+            {
+              ...base,
+              advisor: {
+                instanceId: ProviderInstanceId.make("unknown-instance"),
+                model: "test-model",
+              },
+            },
+            DESK_CTX,
+          )
+          .pipe(Effect.result);
+        assert.isTrue(Result.isFailure(unknownInstance));
+        if (Result.isFailure(unknownInstance)) {
+          assert.strictEqual(unknownInstance.failure.code, "advisor");
+        }
+        const unknownModel = yield* service
+          .discuss(
+            {
+              ...base,
+              requestId: "advisor-bad-2",
+              advisor: { instanceId: TEST_MODEL.instanceId, model: "not-a-model" },
+            },
+            DESK_CTX,
+          )
+          .pipe(Effect.result);
+        assert.isTrue(Result.isFailure(unknownModel));
+        if (Result.isFailure(unknownModel)) {
+          assert.strictEqual(unknownModel.failure.code, "advisor");
+        }
+        const emptyMessage = yield* service
+          .discuss(
+            { ...base, requestId: "advisor-bad-3", advisor: TEST_MODEL, message: "   " },
+            DESK_CTX,
+          )
+          .pipe(Effect.result);
+        assert.isTrue(Result.isFailure(emptyMessage));
+        if (Result.isFailure(emptyMessage)) {
+          assert.strictEqual(emptyMessage.failure.code, "body");
+        }
+        assert.strictEqual(state.sendCalls, 0);
+        assert.strictEqual(state.threadCreates.length, 0);
+      }),
+      sql,
+    );
+  }).pipe(Effect.provide(sqlite)),
+);
+
+it.effect("YC Desk 讨论顾问对篡改线程、无效输出、超时与发送失败故障关闭", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const sql = yield* SqlClient.SqlClient;
+    const state = makeFakeState();
+    state.advisorOutput = { reply: "ok", leader: "", members: [] };
+    // A tampered advisor thread that is not the read-only contract must fail closed.
+    state.threads.set(advisorThreadId(TEST_WORKSPACE, ROOM, TEST_INSTANCE, "test-model"), {
+      projectId: TEST_PROJECT,
+      interactionMode: "default",
+      runtimeMode: "full-access",
+      deletedAt: null,
+    });
+    return yield* withStack(
+      state,
+      undefined,
+      Effect.gen(function* () {
+        const service = yield* TeamService.TeamService;
+        const input = {
+          projectId: TEST_PROJECT,
+          room: ROOM,
+          requestId: "advisor-fail-1",
+          advisor: TEST_MODEL,
+          goal: "Goal",
+          message: "Hello",
+          history: [],
+          draft: null,
+        } as const;
+        const tampered = yield* service.discuss(input, DESK_CTX).pipe(Effect.result);
+        assert.isTrue(Result.isFailure(tampered));
+        if (Result.isFailure(tampered)) assert.strictEqual(tampered.failure.code, "advisor");
+        assert.strictEqual(state.sendCalls, 0);
+        assert.strictEqual(state.threadCreates.length, 0);
+
+        // Remove the tampered thread so the service can create the real read-only thread.
+        state.threads.clear();
+        state.advisorTimedOut = true;
+        const timedOut = yield* service
+          .discuss({ ...input, requestId: "advisor-fail-2" }, DESK_CTX)
+          .pipe(Effect.result);
+        assert.isTrue(Result.isFailure(timedOut));
+        if (Result.isFailure(timedOut)) assert.strictEqual(timedOut.failure.code, "advisor");
+        assert.strictEqual(state.sendCalls, 1);
+
+        state.advisorTimedOut = false;
+        state.advisorOutput = { reply: 123, leader: "", members: [] };
+        const invalidOutput = yield* service
+          .discuss({ ...input, requestId: "advisor-fail-3" }, DESK_CTX)
+          .pipe(Effect.result);
+        assert.isTrue(Result.isFailure(invalidOutput));
+        if (Result.isFailure(invalidOutput)) {
+          assert.strictEqual(invalidOutput.failure.code, "advisor");
+        }
+
+        state.advisorOutput = { reply: "ok", leader: "", members: [] };
+        state.sendError = { _tag: "ThreadManagementFailure" };
+        const sendFailed = yield* service
+          .discuss({ ...input, requestId: "advisor-fail-4" }, DESK_CTX)
+          .pipe(Effect.result);
+        assert.isTrue(Result.isFailure(sendFailed));
+        if (Result.isFailure(sendFailed)) assert.strictEqual(sendFailed.failure.code, "advisor");
+        state.sendError = null;
+      }),
+      sql,
+    );
   }).pipe(Effect.provide(sqlite)),
 );
 

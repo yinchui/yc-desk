@@ -102,6 +102,8 @@ import {
   useTeamWorkspace,
   useTeamWorkspaceStore,
   type DeskCommandOutcome,
+  type DeskDiscussOutcome,
+  type DeskDiscussRequest,
   type PendingOriginalMessage,
 } from "./team/SetupView";
 import * as Option from "effect/Option";
@@ -3607,6 +3609,10 @@ export default function ChatView(props: ChatViewProps) {
     label: "YC Desk command",
     reportFailure: false,
   });
+  const runDeskDiscuss = useAtomCommand(serverEnvironment.deskDiscuss, {
+    label: "YC Desk advisor discussion",
+    reportFailure: false,
+  });
   // A board version conflict bumps this key, which re-runs the deskSetup query through a
   // fresh atom-family entry and re-merges the server's task snapshot below.
   const [deskSetupRefreshKey, setDeskSetupRefreshKey] = useState(0);
@@ -3711,6 +3717,34 @@ export default function ChatView(props: ChatViewProps) {
       },
     });
   });
+  /** Read-only team-design discussion with one explicitly selected local advisor. */
+  const deskDiscussAdvisor = useStableCallback(
+    async (request: DeskDiscussRequest): Promise<DeskDiscussOutcome> => {
+      if (activeProject === null) {
+        return { ok: false, message: gt`The team command did not complete.`, code: null };
+      }
+      const result = await runDeskDiscuss({
+        environmentId,
+        input: {
+          projectId: activeProject.id,
+          room: DESK_DEFAULT_ROOM,
+          ...request,
+        },
+      });
+      if (AsyncResult.isSuccess(result)) {
+        return { ok: true, reply: result.value.reply, roster: result.value.roster };
+      }
+      const error = Cause.squash(result.cause);
+      const code =
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        typeof (error as { readonly code?: unknown }).code === "string"
+          ? (error as { readonly code: string }).code
+          : null;
+      return { ok: false, message: deskCommandErrorText(error), code };
+    },
+  );
   /** Every team control runs one desk command with an explicit idempotent requestId. */
   const deskRun = useStableCallback(
     async (
@@ -4364,6 +4398,7 @@ export default function ChatView(props: ChatViewProps) {
         deskRun={deskRun}
         deskChoose={deskChoose}
         deskSaveDraft={deskSaveDraft}
+        discussAdvisor={deskDiscussAdvisor}
         onTeamConfirmed={handleTeamConfirmed}
         onTeamSkipped={handleTeamSkipped}
         onRetryPark={retryPark}

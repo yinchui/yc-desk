@@ -115,6 +115,8 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.agentFeedbackAnswerRequest]: AuthOrchestrationOperateScope,
   // Desk commands drive the team members' agent runs on this machine.
   [WS_METHODS.deskCommand]: AuthOrchestrationOperateScope,
+  // Advisor discussion starts a read-only local agent turn on this machine.
+  [WS_METHODS.deskDiscuss]: AuthOrchestrationOperateScope,
   // Desk events replay the team room's public log.
   [WS_METHODS.deskSubscribe]: AuthOrchestrationReadScope,
 } as const;
