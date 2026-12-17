@@ -134,7 +134,7 @@ test("B9 简单问题直投与手工拆解", () => {
   const manual = Scheduler.manualBreakdown("build x", ["a", "b"], "b");
   expect(manual.tasks.length).toBe(1);
   expect(manual.tasks[0]!.member).toBe("b");
-  expect(manual.tasks[0]!.reviewer).toBe("b");
+  expect(manual.tasks[0]!.reviewer).toBeNull();
 });
 
 const sqlite = NodeSqliteClient.layer({ filename: ":memory:" });

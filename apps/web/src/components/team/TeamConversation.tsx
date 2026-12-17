@@ -1,3 +1,4 @@
+import ChatMarkdown from "../ChatMarkdown";
 import { useAtomValue } from "@effect/atom-react";
 import { BotIcon, CirclePauseIcon, TerminalSquareIcon } from "lucide-react";
 import { T, useGT } from "gt-react";
@@ -251,9 +252,15 @@ export default function TeamConversation(props: TeamConversationProps) {
                         <span className="truncate text-muted-foreground">{row.artifact}</span>
                       )}
                     </p>
-                    <p className="whitespace-pre-wrap break-words rounded-xl border border-border bg-card px-4 py-3 text-sm text-foreground">
-                      {row.text}
-                    </p>
+                    {row.sender === "you" ? (
+                      <p className="whitespace-pre-wrap break-words rounded-xl border border-border bg-card px-4 py-3 text-sm text-foreground">
+                        {row.text}
+                      </p>
+                    ) : (
+                      <div className="min-w-0 overflow-x-auto break-words rounded-xl border border-border bg-card px-5 py-4 text-sm leading-7 text-foreground [&_table]:w-full [&_th]:bg-muted/60 [&_tbody_tr:nth-child(even)]:bg-muted/20">
+                        <ChatMarkdown cwd={undefined} text={row.text} />
+                      </div>
+                    )}
                     {row.replyTo === null ? null : (
                       <p className="text-xs text-muted-foreground">
                         <T>In reply to a previous message</T>
@@ -298,9 +305,9 @@ export default function TeamConversation(props: TeamConversationProps) {
                       </button>
                       <span className="text-muted-foreground">{reasonLabel(row.reason)}</span>
                     </p>
-                    <p className="whitespace-pre-wrap break-words rounded-xl border border-border bg-card px-4 py-3 text-sm text-foreground">
-                      {row.text}
-                    </p>
+                    <div className="min-w-0 overflow-x-auto break-words rounded-xl border border-border bg-card px-5 py-4 text-sm leading-7 text-foreground [&_table]:w-full [&_th]:bg-muted/60 [&_tbody_tr:nth-child(even)]:bg-muted/20">
+                      <ChatMarkdown cwd={undefined} text={row.text} />
+                    </div>
                   </div>
                 );
               }

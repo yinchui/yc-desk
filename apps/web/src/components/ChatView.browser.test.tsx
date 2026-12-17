@@ -2429,3 +2429,17 @@ it("C15 refreshes a running card on asynchronous reply while the board is visibl
   );
   expect(countOf('[data-task-column="running"] [data-task-card="t1"]')).toBe(0);
 });
+
+it("renders team replies as formatted headings, tables and emphasis", async () => {
+  const text = "## Results\n\n| Current | Value |\n|---:|---:|\n| 200 | 29.50 |\n\n- **Verified**";
+  const reply = {
+    ...deskHandoffEvent("reply:md", 1, "m1", "m2", "done"),
+    kind: "reply",
+    body: { type: "reply", member: "m1", run: "md", text },
+  };
+  using _events = answerRpc(WS_METHODS.deskSubscribe, () => Stream.fromIterable([reply]));
+  await using _app = await renderDeskThread("thread-c15-md", deskTeamSetupSnapshot());
+  await expect.element(page.getByRole("heading", { name: "Results" })).toBeVisible();
+  await expect.element(page.getByRole("cell", { name: "29.50" })).toBeVisible();
+  expect(countOf("li strong")).toBeGreaterThan(0);
+});

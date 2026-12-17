@@ -1211,7 +1211,22 @@ const make = Effect.gen(function* () {
           if (!task || task.attempt !== row.attempt || task.member !== row.member) return;
           const input = { scope, taskId, attempt: task.attempt, revision: task.revision };
           if (task.state === "running" && text) {
-            yield* scheduler.complete({ ...input, artifact: row.run });
+            const finished = yield* scheduler.complete({ ...input, artifact: row.run });
+            // A normal chat reply has no review contract. Use the regular acceptance
+            // path so leases and dependent jobs obey the same rules as manual review.
+            if (
+              finished.state === "review" &&
+              finished.attempt === row.attempt &&
+              finished.reviewer === null &&
+              finished.files.length === 0
+            ) {
+              yield* scheduler.review({
+                ...input,
+                revision: finished.revision,
+                accepted: true,
+                opinion: "reply delivered",
+              });
+            }
           } else if (task.state === "running" || task.state === "stopping") {
             yield* scheduler.fail({
               ...input,

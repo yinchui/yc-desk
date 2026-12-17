@@ -112,7 +112,7 @@ export function manualBreakdown(
               title: text,
               member: owner,
               deps: [],
-              reviewer: leader,
+              reviewer: null,
               files: [],
             },
           ],
