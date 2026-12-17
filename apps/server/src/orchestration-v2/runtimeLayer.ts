@@ -2,6 +2,7 @@ import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as GuestShareService from "../guest/GuestShareService.ts";
 import * as UsageLimitRecoveryWorker from "./UsageLimitRecoveryWorker.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
+import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
@@ -66,6 +67,16 @@ import * as ThreadIssueService from "./ThreadIssueService.ts";
 import * as ThreadImportService from "./ThreadImportService.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
+import * as TeamFileLeaseStore from "../team/FileLeaseStore.ts";
+import * as TeamDeskWorktreeProvisioner from "../team/DeskWorktreeProvisioner.ts";
+import * as TeamPolicyStore from "../team/PolicyStore.ts";
+import * as TeamRecovery from "../team/Recovery.ts";
+import * as TeamRelay from "../team/TeamRelay.ts";
+import * as TeamRouterSession from "../team/RouterSession.ts";
+import * as TeamScheduler from "../team/Scheduler.ts";
+import * as TeamService from "../team/TeamService.ts";
+import * as TeamStore from "../team/TeamStore.ts";
+import * as TeamThreadBridge from "../team/ThreadBridge.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
@@ -274,6 +285,84 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImp
     ),
   ),
 );
+
+// C12 team runtime: 4 machine / 2 per-instance slots; writing tasks get an isolated
+// git worktree from committed HEAD (DeskWorktreeProvisioner, owned by C12) or stay
+// awaiting-isolation. Tracked later scope: worktree merge-back/cleanup, model-based
+// planner; details in task-12-report.md.
+export const layerTeamSchedulerRuntime = Layer.succeed(TeamScheduler.SchedulerRuntime, {
+  wholeMachineSlots: Effect.fn("SchedulerRuntime.wholeMachineSlots")(function* () {
+    return yield* Effect.succeed(4);
+  }),
+  perInstanceSlots: Effect.fn("SchedulerRuntime.perInstanceSlots")(function* (_instance: string) {
+    return yield* Effect.succeed(2);
+  }),
+  isolationEnforced: Effect.fn("SchedulerRuntime.isolationEnforced")(function* () {
+    return yield* Effect.succeed(false);
+  }),
+  providerCapability: Effect.fn("SchedulerRuntime.providerCapability")(function* (
+    _instance: string,
+  ) {
+    return yield* Effect.succeed({
+      runtimeMode: false,
+      toolAllowlist: false,
+      resourceBounds: false,
+    });
+  }),
+});
+
+/** A model-based planner is a tracked later scope; the manual breakdown fallback stays. */
+export const layerTeamPlanner = TeamScheduler.plannerUnavailable;
+
+const layerTeamStoreProvided = Layer.mergeAll(
+  TeamStore.layer,
+  TeamFileLeaseStore.layer,
+  TeamPolicyStore.layer,
+);
+
+const layerTeamThreadBridgeProvided = TeamThreadBridge.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(layerTeamStoreProvided, layerThreadManagementProvided, ProjectStore.layer),
+  ),
+);
+
+export const layerTeam = TeamService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      layerTeamStoreProvided,
+      layerTeamThreadBridgeProvided,
+      TeamRouterSession.layer.pipe(Layer.provide(layerThreadManagementProvided)),
+      TeamScheduler.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            layerTeamStoreProvided,
+            layerTeamThreadBridgeProvided,
+            layerTeamPlanner,
+            layerTeamSchedulerRuntime,
+          ),
+        ),
+      ),
+      TeamRecovery.layer.pipe(
+        Layer.provide(Layer.mergeAll(layerTeamStoreProvided, layerTeamThreadBridgeProvided)),
+      ),
+      TeamRelay.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            layerTeamStoreProvided,
+            layerTeamThreadBridgeProvided,
+            TeamRelay.defaultConfigLayer,
+          ),
+        ),
+      ),
+      // TeamService computes the pending-approval projection itself (same capability the
+      // scheduler evaluates with), so the runtime is provided at the service level too.
+      layerTeamSchedulerRuntime,
+      // C12 owns isolated worktree provisioning; GitWorkflowService is provided at app level.
+      TeamDeskWorktreeProvisioner.layer,
+    ),
+  ),
+);
+
 export const layerProjectSetupScriptRunner = ProjectSetupScriptRunner.layer.pipe(
   Layer.provide(layerProjectService),
   // Whether a thread came from a linked environment, which skips setup.
@@ -427,6 +516,9 @@ export const layerScheduledTask = layerScheduledTaskProvided.pipe(Layer.provide(
 export const layerProduction = Layer.mergeAll(
   WorktreeBranchSync.layer.pipe(Layer.provide(layerThreadManagementProvided)),
   layerCore,
+  // The team graph consumes the core services, so it joins provided instead of
+  // creating dependencies between layers of the same Layer.mergeAll call.
+  layerTeam.pipe(Layer.provide(layerCore)),
   layerManagedProjectFoldersProvided,
   layerThreadLaunchProvided,
   layerThreadImportProvided,

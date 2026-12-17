@@ -23,6 +23,7 @@ import * as PeerLinkRequests from "./peer/PeerLinkRequests.ts";
 import * as PeerLinks from "./peer/PeerLinks.ts";
 import * as PeerThreadRelay from "./peer/PeerThreadRelay.ts";
 import * as ThreadHandoff from "./peer/handoff/ThreadHandoff.ts";
+import * as TeamService from "./team/TeamService.ts";
 
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -46,6 +47,7 @@ import {
   AuthAccessStreamError,
   type AuthAccessStreamEvent,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   AuthTerminalOperateScope,
   AuthProvidersManageScope,
   type AuthEnvironmentScope,
@@ -3197,6 +3199,26 @@ export const layerWsRpc = (
         [WS_METHODS.workflowsSaveDefinition]: (input) =>
           workflowDefinitions.save(input.name, input.source),
         [WS_METHODS.workflowsDeleteDefinition]: (input) => workflowDefinitions.remove(input.name),
+        // Desk commands and replay: only the identified local desktop session is admitted;
+        // remote, relay, tunnel, mobile and older clients fail closed with a DeskError.
+        [WS_METHODS.deskCommand]: (input) =>
+          TeamService.deskCommand(input, {
+            sessionId: currentSession.sessionId,
+            local: currentSession.subject === "desktop-bootstrap",
+            allowed: currentSession.scopes.includes(AuthOrchestrationOperateScope),
+          }),
+        [WS_METHODS.deskSubscribe]: (input) =>
+          TeamService.deskSubscribe(input, {
+            sessionId: currentSession.sessionId,
+            local: currentSession.subject === "desktop-bootstrap",
+            allowed: currentSession.scopes.includes(AuthOrchestrationReadScope),
+          }),
+        [WS_METHODS.deskSetup]: (input) =>
+          TeamService.deskSetup(input, {
+            sessionId: currentSession.sessionId,
+            local: currentSession.subject === "desktop-bootstrap",
+            allowed: currentSession.scopes.includes(AuthOrchestrationReadScope),
+          }),
         [WS_METHODS.scheduledTasksSubscribe]: (_input) =>
           scheduledTasks.subscribeList().pipe(Stream.map(withVisibleWebhookUrls)),
         [WS_METHODS.scheduledTasksUpsert]: (input) => scheduledTasks.upsert(input),

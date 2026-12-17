@@ -233,6 +233,13 @@ const handlers = {
       return yield* service.waitForThread(scope, input);
     }),
   ),
+  yc_team_send: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      return yield* service.teamSend(scope, input);
+    }),
+  ),
   t3_thread_handoff: McpToolAccess.writesThreads(
     () => [],
     (input) =>

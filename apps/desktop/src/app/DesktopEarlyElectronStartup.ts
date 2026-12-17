@@ -11,6 +11,7 @@ import {
 } from "../linuxSecretStorage.ts";
 import {
   resolveDesktopBaseDir,
+  resolveDesktopBaseDirSafely,
   resolveDesktopStateDir,
   type JoinPath,
 } from "./DesktopStatePaths.ts";
@@ -53,11 +54,15 @@ function resolveEarlyDesktopSettingsPath(input: {
   readonly homeDirectory: string;
   readonly joinPath: JoinPath;
 }): string {
-  const t3Home = Option.fromUndefinedOr(input.env.T3CODE_HOME);
-  const baseDir = resolveDesktopBaseDir({
-    homeDirectory: input.homeDirectory,
+  const t3Home = Option.fromUndefinedOr(input.env.YC_DESK_HOME);
+  const baseDir = resolveDesktopBaseDirSafely({
+    candidate: resolveDesktopBaseDir({
+      homeDirectory: input.homeDirectory,
+      joinPath: input.joinPath,
+      t3Home,
+    }),
+    fallback: input.joinPath(input.homeDirectory, ".yc-desk"),
     joinPath: input.joinPath,
-    t3Home,
   });
   const stateDir = resolveDesktopStateDir({
     baseDir,

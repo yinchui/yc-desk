@@ -121,6 +121,7 @@ import {
 } from "../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import { placeholderThreadTitle } from "../orchestration-v2/placeholderThreadTitle.ts";
+import * as TeamRelay from "../team/TeamRelay.ts";
 import { firstLineTitle } from "./firstLineTitle.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -209,6 +210,14 @@ type TerminalTaskStatus = Extract<
   "completed" | "failed" | "cancelled" | "interrupted"
 >;
 
+/** `yc_team_send` input: only a target and a message; the sender is resolved from the MCP scope. */
+export interface OrchestratorMcpTeamSendInput {
+  readonly targetMemberId: string;
+  readonly text: string;
+  readonly replyTo?: string | undefined;
+  readonly clientRequestId?: string | undefined;
+}
+
 export interface OrchestratorMcpServiceShape {
   readonly capabilities: (
     scope: McpInvocationScope,
@@ -263,6 +272,10 @@ export interface OrchestratorMcpServiceShape {
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadSendInput,
   ) => Effect.Effect<OrchestratorMcpThreadSendResult, OrchestratorMcpFailure>;
+  readonly teamSend: (
+    scope: McpInvocationScope,
+    input: OrchestratorMcpTeamSendInput,
+  ) => Effect.Effect<TeamRelay.TeamRelayReceipt, OrchestratorMcpFailure>;
   readonly waitForThread: (
     scope: McpInvocationScope,
     input: OrchestratorMcpThreadWaitInput,
@@ -313,6 +326,20 @@ export function threadManagementFailure(error: unknown): OrchestratorMcpFailure 
       return failure("orchestration_error", error.message);
     case "ThreadManagementProviderInstanceDisabledError":
       return failure("invalid_request", error.message);
+  }
+}
+
+function teamRelayFailure(error: TeamRelay.TeamRelayError): OrchestratorMcpFailure {
+  switch (error._tag) {
+    case "TeamRelayCallerNotMemberError":
+    case "TeamRelayTargetNotMemberError":
+    case "TeamRelayCrossRoomError":
+    case "TeamRelayCrossWorkspaceError":
+    case "TeamRelayNotConfiguredError":
+    case "TeamRelayConflictError":
+      return failure("invalid_request", error.message);
+    default:
+      return failure("orchestration_error", error.message);
   }
 }
 
@@ -4148,6 +4175,35 @@ const make = Effect.gen(function* () {
         delivery: result.delivery,
         ...(result.read === undefined ? {} : { read: result.read }),
       } satisfies OrchestratorMcpThreadSendResult;
+    }),
+    teamSend: Effect.fn("OrchestratorMcpService.teamSend")(function* (scope, input) {
+      const { scope: threadScope, parent } = yield* loadThreadCaller(scope, "yc_team_send");
+      const projectId = yield* resolveProjectTarget(parent, undefined);
+      // TeamRelay is wired by C12; until then a call fails closed instead of forging an identity.
+      const relay = yield* Effect.serviceOption(TeamRelay.TeamRelay);
+      if (Option.isNone(relay)) {
+        return yield* failure(
+          "orchestration_error",
+          "Team member relay is not available in this environment.",
+        );
+      }
+      return yield* relay.value
+        .send({
+          environmentId: threadScope.environmentId,
+          projectId,
+          callerThreadId: threadScope.thread.threadId,
+          modelSelection: parent.thread.modelSelection,
+          branch: parent.thread.branch,
+          worktreePath: parent.thread.worktreePath,
+          createdBy: "agent",
+          creationSource: "mcp",
+          kind: "mention",
+          targetMemberId: input.targetMemberId,
+          text: input.text,
+          replyTo: input.replyTo ?? null,
+          clientRequestId: yield* requestKey(input.clientRequestId),
+        })
+        .pipe(Effect.mapError(teamRelayFailure));
     }),
     waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
       const { parent, target } = yield* loadScopedThread(scope, input.threadId, []);

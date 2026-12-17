@@ -52,18 +52,23 @@ import { expect, test } from "vite-plus/test";
 **建议共用的端口**　下列类型放到 apps/server/src/team/TeamStore.ts，使用 Effect 和 ThreadManagementSendInput 的类型导入。将用户选择、交接目标和运行标识分开，不能把显示名称用于投递。A4 定义存储方法，B8 的桥接接收已从存储中确认的输入，B9 在领取成功后才允许执行，B11 使用同一份记录对账。
 
 ```ts
-import type * as Effect from "effect/Effect"
-import type { ThreadManagementSendInput } from "../orchestration-v2/ThreadManagementService.ts"
-import type { Choice,Setup } from "./SetupGate.ts"
-export type TeamScope={workspace:string;room:string}
-export type Attempt=TeamScope & {message:string;member:string;attempt:number;revision:number}
-export type Ticket=Attempt & {input:ThreadManagementSendInput}
-export type TeamStore={
-  decide:(workspace:string,revision:number,choice:Choice)=>Effect.Effect<Setup,Error>
-  claim:(key:Attempt)=>Effect.Effect<Ticket|null,Error>
-  record:(key:Attempt,runId:string,state:string)=>Effect.Effect<void,Error>
-  recover:(scope:TeamScope)=>Effect.Effect<readonly Ticket[],Error>
-}
+import type * as Effect from "effect/Effect";
+import type { ThreadManagementSendInput } from "../orchestration-v2/ThreadManagementService.ts";
+import type { Choice, Setup } from "./SetupGate.ts";
+export type TeamScope = { workspace: string; room: string };
+export type Attempt = TeamScope & {
+  message: string;
+  member: string;
+  attempt: number;
+  revision: number;
+};
+export type Ticket = Attempt & { input: ThreadManagementSendInput };
+export type TeamStore = {
+  decide: (workspace: string, revision: number, choice: Choice) => Effect.Effect<Setup, Error>;
+  claim: (key: Attempt) => Effect.Effect<Ticket | null, Error>;
+  record: (key: Attempt, runId: string, state: string) => Effect.Effect<void, Error>;
+  recover: (scope: TeamScope) => Effect.Effect<readonly Ticket[], Error>;
+};
 ```
 
 **提交纪律**　对每项先执行红灯命令，若失败原因是环境异常先修环境。绿灯后只暂存该项文件，检查 git diff --cached，按任务提交。任何未满足的集成验收都阻止勾选该任务。计划中的预期结果不代表已运行过应用。
@@ -72,64 +77,76 @@ export type TeamStore={
 
 下表列核心文件，逐项清单中的新增、修改和测试路径构成完整变更边界。新模块不得在导入时产生 I/O。
 
-|编号|独立交付|核心文件|
-|---|---|---|
-|A1|隔离桌面身份和启动目录|`apps/desktop/src/app/DeskIdentity.ts`|
-|A2|从本机注册表筛选成员候选|`apps/server/src/team/LocalProvider.ts`|
-|A3|定义可验证的团队配置与成员身份|`packages/contracts/src/DeskTeam.ts`|
-|A4|持久化组队状态与待发消息|`apps/server/src/team/SetupGate.ts`|
-|B5|显式提及与无负责人智能路由|`apps/server/src/team/Route.ts`|
-|B6|分级授权与模式切换|`apps/server/src/team/Authority.ts`|
-|B7|写入范围与文件冲突|`apps/server/src/team/FileClaims.ts`|
-|B8|独立线程绑定和去重投递|`apps/server/src/team/Delivery.ts`|
-|B9|任务图、并行领取与验收|`apps/server/src/team/ReadyTasks.ts`|
-|B10|成员定向交接与循环保护|`apps/server/src/team/Handoff.ts`|
-|B11|停止、改派和重启对账|`apps/server/src/team/Recovery.ts`|
-|C12|接通本地 RPC、团队服务和事件重放|`packages/contracts/src/DeskWire.ts`|
-|C13|第二版桌面外壳与首次组队|`apps/web/src/components/team/SetupView.ts`|
-|C14|群聊时间线、路由和权限控制|`apps/web/src/components/team/Timeline.ts`|
-|C15|看板和对话共用一份任务状态|`apps/web/src/components/team/Board.ts`|
-|C16|双成员并行、停机与恢复验收|`apps/server/src/team/TeamFlow.test.ts`|
+| 编号 | 独立交付                         | 核心文件                                    |
+| ---- | -------------------------------- | ------------------------------------------- |
+| A1   | 隔离桌面身份和启动目录           | `apps/desktop/src/app/DeskIdentity.ts`      |
+| A2   | 从本机注册表筛选成员候选         | `apps/server/src/team/LocalProvider.ts`     |
+| A3   | 定义可验证的团队配置与成员身份   | `packages/contracts/src/DeskTeam.ts`        |
+| A4   | 持久化组队状态与待发消息         | `apps/server/src/team/SetupGate.ts`         |
+| B5   | 显式提及与无负责人智能路由       | `apps/server/src/team/Route.ts`             |
+| B6   | 分级授权与模式切换               | `apps/server/src/team/Authority.ts`         |
+| B7   | 写入范围与文件冲突               | `apps/server/src/team/FileClaims.ts`        |
+| B8   | 独立线程绑定和去重投递           | `apps/server/src/team/Delivery.ts`          |
+| B9   | 任务图、并行领取与验收           | `apps/server/src/team/ReadyTasks.ts`        |
+| B10  | 成员定向交接与循环保护           | `apps/server/src/team/Handoff.ts`           |
+| B11  | 停止、改派和重启对账             | `apps/server/src/team/Recovery.ts`          |
+| C12  | 接通本地 RPC、团队服务和事件重放 | `packages/contracts/src/DeskWire.ts`        |
+| C13  | 第二版桌面外壳与首次组队         | `apps/web/src/components/team/SetupView.ts` |
+| C14  | 群聊时间线、路由和权限控制       | `apps/web/src/components/team/Timeline.ts`  |
+| C15  | 看板和对话共用一份任务状态       | `apps/web/src/components/team/Board.ts`     |
+| C16  | 双成员并行、停机与恢复验收       | `apps/server/src/team/TeamFlow.test.ts`     |
 
 ## 跨模块接线契约
 
 **顺序**　先做 A1–A4，再做 B5–B11，最后 C12–C16。团队服务在 A4 建立存储边界，B 组用仓库真实线程服务注入测试层，C12 统一注册桌面入口。B10 把发送逻辑放在服务端团队模块，MCP 只调用该模块，不反向依赖 WS。新增表号若已占用，按清单末号顺延并同步测试。避免修改现有编排事件历史。
 
-| 动作 | body 必填内容 | 成功与失败边界 |
-| --- | --- | --- |
-| draft | 目标、候选实例 ID、草案、是否请求讨论 | 只更新草案，讨论会话不接收原任务执行权 |
-| choose | confirm、skip 或 cancel，确认时附 roster | 使用旧 revision 保护，成功后消费唯一待发请求 |
-| post | text、to、自动路由开关，可附 replyTo | 先记录请求。new 状态只暂存，solo 沿用单人路径，team 由服务端核对目标 |
-| assign | taskId、memberId、deps、files、验收人 | 同房间校验、图校验、旧尝试停写后改派 |
-| policy | mode、scope、level、限制条件 | 用户专属，写入版本后重新判定队列 |
-| approve | taskId、attempt、动作摘要、策略版本、到期时间 | 版本或参数变化后旧批准无效 |
-| stop / resume | 范围、目标 ID、attempt | 先关闭领取，终态前不归还占用，已取消任务恢复须创建新尝试 |
-| review | taskId、attempt、accepted、意见 | 拒绝过期结果，验收与生成后继事件同事务 |
+| 动作          | body 必填内容                                 | 成功与失败边界                                                       |
+| ------------- | --------------------------------------------- | -------------------------------------------------------------------- |
+| draft         | 目标、候选实例 ID、草案、是否请求讨论         | 只更新草案，讨论会话不接收原任务执行权                               |
+| choose        | confirm、skip 或 cancel，确认时附 roster      | 使用旧 revision 保护，成功后消费唯一待发请求                         |
+| post          | text、to、自动路由开关，可附 replyTo          | 先记录请求。new 状态只暂存，solo 沿用单人路径，team 由服务端核对目标 |
+| assign        | taskId、memberId、deps、files、验收人         | 同房间校验、图校验、旧尝试停写后改派                                 |
+| policy        | mode、scope、level、限制条件                  | 用户专属，写入版本后重新判定队列                                     |
+| approve       | taskId、attempt、动作摘要、策略版本、到期时间 | 版本或参数变化后旧批准无效                                           |
+| stop / resume | 范围、目标 ID、attempt                        | 先关闭领取，终态前不归还占用，已取消任务恢复须创建新尝试             |
+| review        | taskId、attempt、accepted、意见               | 拒绝过期结果，验收与生成后继事件同事务                               |
 
 **存储与投递**　每个命令用服务端校验的 workspace 和 requestId 查原收据。相同 ID、不同正文报冲突。首次提交先落事件再确认客户端，投递失败由原记录恢复。数据库写事务内不请求模型。以下为 TeamStore 的真实 SQL 形状，使用 Effect SQL 标签参数，禁止拼接用户输入。令牌、原生登录信息和私有工具日志不进入公共事件。
 
 ```ts
-import * as Effect from "effect/Effect"
-import * as SqlClient from "effect/sql/SqlClient"
+import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 
-export const reserveDelivery = (workspace:string, room:string, msg:string,
-  member:string, attempt:number, command:string) => Effect.gen(function* () {
-  const sql = yield* SqlClient.SqlClient
-  const rows = yield* sql<{command:string}>`
+export const reserveDelivery = (
+  workspace: string,
+  room: string,
+  msg: string,
+  member: string,
+  attempt: number,
+  command: string,
+) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{ command: string }>`
     INSERT INTO yc_delivery(workspace,room,msg,member,attempt,command,state)
     VALUES (${workspace},${room},${msg},${member},${attempt},${command},'pending')
-    ON CONFLICT(workspace,room,msg,member,attempt) DO NOTHING RETURNING command`
-  return rows.length === 1
-})
+    ON CONFLICT(workspace,room,msg,member,attempt) DO NOTHING RETURNING command`;
+    return rows.length === 1;
+  });
 ```
 
 **线程与执行**　用 ThreadManagementService.ts:163–191 的 ThreadManagementSendInput/Result 和 219–233 的中断参数。服务端生成品牌 ID 并持久化，先获取 getThreadRecords(threadId, []) 核对 projectId。已有运行返回 queued 时保持排队。对已领取的批次使用下方 Effect 组合子，子项失败分别记账。Effect 并发只保证投递并行，仍须用真实运行事件判定模型是否重叠。
 
 ```ts
-import * as Effect from "effect/Effect"
-export const runBatch = <A,B,E,R>(jobs:readonly A[],send:(job:A)=>Effect.Effect<B,E,R>,slots:number) =>
-  Effect.forEach(jobs.slice(0,Math.max(0,slots)), job=>Effect.result(send(job)),
-    {concurrency:Math.max(1,slots)})
+import * as Effect from "effect/Effect";
+export const runBatch = <A, B, E, R>(
+  jobs: readonly A[],
+  send: (job: A) => Effect.Effect<B, E, R>,
+  slots: number,
+) =>
+  Effect.forEach(jobs.slice(0, Math.max(0, slots)), (job) => Effect.result(send(job)), {
+    concurrency: Math.max(1, slots),
+  });
 ```
 
 **公共与私有**　路由、讨论与正式执行三种会话分离。每回合只带角色、工作区目标、必要结论、授权引用和当前任务。跨项目记忆遵循现有 applies_to。公共结果按运行 ID 映射回成员与尝试，不能让线程详情绕过权限。聊天与看板使用同一事件投影。新增能力仅对已识别的本地桌面开放，移动端、远程、relay、隧道和旧客户端继续使用现有单人路径。隐藏功能入口不能代替服务端拒绝。
@@ -138,13 +155,16 @@ export const runBatch = <A,B,E,R>(jobs:readonly A[],send:(job:A)=>Effect.Effect<
 
 ```ts
 const WsDeskCommandRpc = Rpc.make(WS_METHODS.deskCommand, {
-  payload: DeskCommand, success: DeskReceipt,
+  payload: DeskCommand,
+  success: DeskReceipt,
   error: Schema.Union([DeskError, EnvironmentAuthorizationError]),
-})
+});
 const WsDeskSubscribeRpc = Rpc.make(WS_METHODS.deskSubscribe, {
-  payload: DeskCursor, success: DeskEvent, stream: true,
+  payload: DeskCursor,
+  success: DeskEvent,
+  stream: true,
   error: Schema.Union([DeskError, EnvironmentAuthorizationError]),
-})
+});
 ```
 
 ```ts
@@ -179,20 +199,21 @@ deskCommand: createEnvironmentRpcCommand(runtime, {
 - [ ] **1.** 在测试文件加入下列断言。使用文件头约定的 Vitest 导入。
 
 ```ts
-import { deskIdentity } from "./DeskIdentity.ts"
+import { deskIdentity } from "./DeskIdentity.ts";
 test("A1 隔离桌面身份和启动目录", () => {
-  expect(deskIdentity(false)).toEqual({name:'YC Desk',id:'com.yc.desk',dir:'yc-desk'})
-  expect(deskIdentity(true).dir).not.toBe(deskIdentity(false).dir)
-})
+  expect(deskIdentity(false)).toEqual({ name: "YC Desk", id: "com.yc.desk", dir: "yc-desk" });
+  expect(deskIdentity(true).dir).not.toBe(deskIdentity(false).dir);
+});
 ```
 
 - [ ] **2.** 运行 `vp.cmd test run apps/desktop/src/app/DesktopAppIdentity.test.ts apps/desktop/src/app/DesktopUserData.test.ts apps/desktop/src/app/DesktopEarlyElectronStartup.test.ts scripts/build-desktop-artifact.test.ts -t "A1 "`。预期因 deskIdentity 未定义或缺少导出而失败。
 - [ ] **3.** 在核心文件写入以下最小实现。
 
 ```ts
-export function deskIdentity(dev:boolean) {
-  return dev ? {name:"YC Desk Dev",id:"com.yc.desk.dev",dir:"yc-desk-dev"}
-             : {name:"YC Desk",id:"com.yc.desk",dir:"yc-desk"}
+export function deskIdentity(dev: boolean) {
+  return dev
+    ? { name: "YC Desk Dev", id: "com.yc.desk.dev", dir: "yc-desk-dev" }
+    : { name: "YC Desk", id: "com.yc.desk", dir: "yc-desk" };
 }
 ```
 
@@ -231,24 +252,25 @@ git commit -m "YC Desk A1 隔离桌面身份和启动目录"
 - [ ] **1.** 在测试文件加入下列断言。使用文件头约定的 Vitest 导入。
 
 ```ts
-import { availability } from "./LocalProvider.ts"
+import { availability } from "./LocalProvider.ts";
 test("A2 从本机注册表筛选成员候选", () => {
-  const p={installed:true,enabled:true,status:'ready',auth:{status:'authenticated'}}
-  expect(availability(p,true)).toBe('ready')
-  expect(availability(p,false)).toBe('unavailable')
-  expect(availability({...p,auth:{status:'unauthenticated'}},true)).toBe('login')
-})
+  const p = { installed: true, enabled: true, status: "ready", auth: { status: "authenticated" } };
+  expect(availability(p, true)).toBe("ready");
+  expect(availability(p, false)).toBe("unavailable");
+  expect(availability({ ...p, auth: { status: "unauthenticated" } }, true)).toBe("login");
+});
 ```
 
 - [ ] **2.** 运行 `vp.cmd test run apps/server/src/team/LocalProvider.test.ts -t "A2 "`。预期因 availability 未定义或缺少导出而失败。
 - [ ] **3.** 在核心文件写入以下最小实现。
 
 ```ts
-type Probe={installed:boolean;enabled:boolean;status:string;auth:{status:string}}
-export function availability(p:Probe,localCli:boolean) {
-  if(!localCli || !p.installed || !p.enabled || ["error","disabled"].includes(p.status)) return "unavailable"
-  if(p.auth.status==="unauthenticated") return "login"
-  return p.auth.status==="authenticated" && p.status==="ready" ? "ready" : "unknown"
+type Probe = { installed: boolean; enabled: boolean; status: string; auth: { status: string } };
+export function availability(p: Probe, localCli: boolean) {
+  if (!localCli || !p.installed || !p.enabled || ["error", "disabled"].includes(p.status))
+    return "unavailable";
+  if (p.auth.status === "unauthenticated") return "login";
+  return p.auth.status === "authenticated" && p.status === "ready" ? "ready" : "unknown";
 }
 ```
 
@@ -286,27 +308,56 @@ git commit -m "YC Desk A2 从本机注册表筛选成员候选"
 - [ ] **1.** 在测试文件加入下列断言。使用文件头约定的 Vitest 导入。
 
 ```ts
-import { validRoster } from "./DeskTeam.ts"
+import { validRoster } from "./DeskTeam.ts";
 test("A3 定义可验证的团队配置与成员身份", () => {
-  const m={id:'a',name:'科研',role:'核对',prompt:'核对单位',instance:'i',model:'m',tools:[],level:0}
-  const r={members:[m,{...m,id:'b',name:'数据'}],leader:null}
-  expect(validRoster(r,new Set(['i']))).toBe(true)
-  expect(validRoster({...r,leader:'ghost'},new Set(['i']))).toBe(false)
-  expect(validRoster({...r,members:[m,m]},new Set(['i']))).toBe(false)
-})
+  const m = {
+    id: "a",
+    name: "科研",
+    role: "核对",
+    prompt: "核对单位",
+    instance: "i",
+    model: "m",
+    tools: [],
+    level: 0,
+  };
+  const r = { members: [m, { ...m, id: "b", name: "数据" }], leader: null };
+  expect(validRoster(r, new Set(["i"]))).toBe(true);
+  expect(validRoster({ ...r, leader: "ghost" }, new Set(["i"]))).toBe(false);
+  expect(validRoster({ ...r, members: [m, m] }, new Set(["i"]))).toBe(false);
+});
 ```
 
 - [ ] **2.** 运行 `vp.cmd test run packages/contracts/src/DeskTeam.test.ts -t "A3 "`。预期因 validRoster 未定义或缺少导出而失败。
 - [ ] **3.** 在核心文件写入以下最小实现。
 
 ```ts
-export type Member={id:string;name:string;role:string;prompt:string;instance:string;model:string;effort?:string;tools:readonly string[];level:number}
-export type Roster={members:readonly Member[];leader:string|null}
-export function validRoster(r:Roster,ready:ReadonlySet<string>) {
-  const ids=new Set(r.members.map(m=>m.id))
-  return ids.size>0 && ids.size===r.members.length && (r.leader===null||ids.has(r.leader))
-    && r.members.every(m=>[m.id,m.name,m.role,m.model,m.prompt].every(s=>s.trim()!=="")
-      && ready.has(m.instance) && Number.isInteger(m.level) && m.level>=0 && m.level<=4)
+export type Member = {
+  id: string;
+  name: string;
+  role: string;
+  prompt: string;
+  instance: string;
+  model: string;
+  effort?: string;
+  tools: readonly string[];
+  level: number;
+};
+export type Roster = { members: readonly Member[]; leader: string | null };
+export function validRoster(r: Roster, ready: ReadonlySet<string>) {
+  const ids = new Set(r.members.map((m) => m.id));
+  return (
+    ids.size > 0 &&
+    ids.size === r.members.length &&
+    (r.leader === null || ids.has(r.leader)) &&
+    r.members.every(
+      (m) =>
+        [m.id, m.name, m.role, m.model, m.prompt].every((s) => s.trim() !== "") &&
+        ready.has(m.instance) &&
+        Number.isInteger(m.level) &&
+        m.level >= 0 &&
+        m.level <= 4,
+    )
+  );
 }
 ```
 
@@ -344,24 +395,24 @@ git commit -m "YC Desk A3 定义可验证的团队配置与成员身份"
 - [ ] **1.** 在测试文件加入下列断言。使用文件头约定的 Vitest 导入。
 
 ```ts
-import { gate } from "./SetupGate.ts"
+import { gate } from "./SetupGate.ts";
 test("A4 持久化组队状态与待发消息", () => {
-  expect(gate('new','cancel',false)).toBe('new')
-  expect(gate('new','confirm',false)).toBe('new')
-  expect(gate('new','skip',false)).toBe('solo')
-  expect(gate('solo','confirm',true)).toBe('team')
-})
+  expect(gate("new", "cancel", false)).toBe("new");
+  expect(gate("new", "confirm", false)).toBe("new");
+  expect(gate("new", "skip", false)).toBe("solo");
+  expect(gate("solo", "confirm", true)).toBe("team");
+});
 ```
 
 - [ ] **2.** 运行 `vp.cmd test run apps/server/src/team/SetupGate.test.ts -t "A4 "`。预期因 gate 未定义或缺少导出而失败。
 - [ ] **3.** 在核心文件写入以下最小实现。
 
 ```ts
-export type Setup="new"|"solo"|"team"
-export type Choice="confirm"|"skip"|"cancel"
-export function gate(state:Setup,action:Choice,valid:boolean):Setup {
-  if(action==="skip") return "solo"
-  return action==="confirm" && valid ? "team" : state
+export type Setup = "new" | "solo" | "team";
+export type Choice = "confirm" | "skip" | "cancel";
+export function gate(state: Setup, action: Choice, valid: boolean): Setup {
+  if (action === "skip") return "solo";
+  return action === "confirm" && valid ? "team" : state;
 }
 ```
 
@@ -413,24 +464,30 @@ git commit -m "YC Desk A4 持久化组队状态与待发消息"
 - [ ] **1.** 在测试文件加入下列断言。使用文件头约定的 Vitest 导入。
 
 ```ts
-import { route } from "./Route.ts"
+import { route } from "./Route.ts";
 test("B5 显式提及与无负责人智能路由", () => {
-  const x={members:['a','b'],to:[],leader:null,auto:true,picks:['b','a','b']}
-  expect(route(x)).toEqual(['b','a'])
-  expect(route({...x,auto:false})).toBeNull()
-  expect(route({...x,to:['b'],leader:'a'})).toEqual(['b'])
-  expect(route({...x,to:['ghost']})).toBeNull()
-})
+  const x = { members: ["a", "b"], to: [], leader: null, auto: true, picks: ["b", "a", "b"] };
+  expect(route(x)).toEqual(["b", "a"]);
+  expect(route({ ...x, auto: false })).toBeNull();
+  expect(route({ ...x, to: ["b"], leader: "a" })).toEqual(["b"]);
+  expect(route({ ...x, to: ["ghost"] })).toBeNull();
+});
 ```
 
 - [ ] **2.** 运行 `vp.cmd test run apps/server/src/team/Route.test.ts -t "B5 "`。预期因 route 未定义或缺少导出而失败。
 - [ ] **3.** 在核心文件写入以下最小实现。
 
 ```ts
-type Route={members:string[];to:string[];leader:string|null;auto:boolean;picks:string[]}
-export function route(x:Route):string[]|null {
-  const ids=x.to.length?x.to:!x.auto?[]:x.leader?[x.leader]:x.picks
-  return ids.length && ids.every(id=>x.members.includes(id))?[...new Set(ids)]:null
+type Route = {
+  members: string[];
+  to: string[];
+  leader: string | null;
+  auto: boolean;
+  picks: string[];
+};
+export function route(x: Route): string[] | null {
+  const ids = x.to.length ? x.to : !x.auto ? [] : x.leader ? [x.leader] : x.picks;
+  return ids.length && ids.every((id) => x.members.includes(id)) ? [...new Set(ids)] : null;
 }
 ```
 
@@ -467,26 +524,44 @@ git commit -m "YC Desk B5 显式提及与无负责人智能路由"
 - [ ] **1.** 在测试文件加入下列断言。使用文件头约定的 Vitest 导入。
 
 ```ts
-import { authorize } from "./Authority.ts"
+import { authorize } from "./Authority.ts";
 test("B6 分级授权与模式切换", () => {
-  const p={mode:'C',level:2,allowed:true,write:true,sensitive:false,approved:false,planned:false,inWindow:true} as const
-  expect(authorize(p)).toBe('ask')
-  expect(authorize({...p,mode:'B'})).toBe('run')
-  expect(authorize({...p,mode:'B',allowed:false})).toBe('deny')
-  expect(authorize({...p,level:0,approved:true})).toBe('deny')
-})
+  const p = {
+    mode: "C",
+    level: 2,
+    allowed: true,
+    write: true,
+    sensitive: false,
+    approved: false,
+    planned: false,
+    inWindow: true,
+  } as const;
+  expect(authorize(p)).toBe("ask");
+  expect(authorize({ ...p, mode: "B" })).toBe("run");
+  expect(authorize({ ...p, mode: "B", allowed: false })).toBe("deny");
+  expect(authorize({ ...p, level: 0, approved: true })).toBe("deny");
+});
 ```
 
 - [ ] **2.** 运行 `vp.cmd test run apps/server/src/team/Authority.test.ts -t "B6 "`。预期因 authorize 未定义或缺少导出而失败。
 - [ ] **3.** 在核心文件写入以下最小实现。
 
 ```ts
-type Policy={mode:"B"|"C";level:number;allowed:boolean;write:boolean;sensitive:boolean;approved:boolean;planned:boolean;inWindow:boolean}
-export function authorize(p:Policy) {
-  if(!p.allowed || !p.inWindow || (p.mode==="C" && p.level===0 && p.write)) return "deny"
-  if(p.sensitive && !p.approved) return "ask"
-  if(p.mode==="B" || !p.write || p.approved) return "run"
-  return p.level===1 || (p.level===2 && !p.planned) ? "ask" : "run"
+type Policy = {
+  mode: "B" | "C";
+  level: number;
+  allowed: boolean;
+  write: boolean;
+  sensitive: boolean;
+  approved: boolean;
+  planned: boolean;
+  inWindow: boolean;
+};
+export function authorize(p: Policy) {
+  if (!p.allowed || !p.inWindow || (p.mode === "C" && p.level === 0 && p.write)) return "deny";
+  if (p.sensitive && !p.approved) return "ask";
+  if (p.mode === "B" || !p.write || p.approved) return "run";
+  return p.level === 1 || (p.level === 2 && !p.planned) ? "ask" : "run";
 }
 ```
 
@@ -524,24 +599,25 @@ git commit -m "YC Desk B6 分级授权与模式切换"
 - [ ] **1.** 在测试文件加入下列断言。使用文件头约定的 Vitest 导入。
 
 ```ts
-import { conflict } from "./FileClaims.ts"
+import { conflict } from "./FileClaims.ts";
 test("B7 写入范围与文件冲突", () => {
-  const a={path:'D:/P/out',write:true}
-  expect(conflict(a,{path:'d:/p/out/a.docx',write:false})).toBe(true)
-  expect(conflict(a,{path:'D:/P/out2',write:true})).toBe(false)
-  expect(conflict({...a,write:false},{...a,write:false})).toBe(false)
-})
+  const a = { path: "D:/P/out", write: true };
+  expect(conflict(a, { path: "d:/p/out/a.docx", write: false })).toBe(true);
+  expect(conflict(a, { path: "D:/P/out2", write: true })).toBe(false);
+  expect(conflict({ ...a, write: false }, { ...a, write: false })).toBe(false);
+});
 ```
 
 - [ ] **2.** 运行 `vp.cmd test run apps/server/src/team/FileClaims.test.ts -t "B7 "`。预期因 conflict 未定义或缺少导出而失败。
 - [ ] **3.** 在核心文件写入以下最小实现。
 
 ```ts
-type Claim={path:string;write:boolean}
-export function conflict(a:Claim,b:Claim) {
-  const norm=(s:string)=>s.replaceAll("\\","/").replace(/\/+$/,"").toLowerCase()+"/"
-  const x=norm(a.path),y=norm(b.path)
-  return (a.write||b.write) && (x.startsWith(y)||y.startsWith(x))
+type Claim = { path: string; write: boolean };
+export function conflict(a: Claim, b: Claim) {
+  const norm = (s: string) => s.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase() + "/";
+  const x = norm(a.path),
+    y = norm(b.path);
+  return (a.write || b.write) && (x.startsWith(y) || y.startsWith(x));
 }
 ```
 
@@ -580,29 +656,31 @@ git commit -m "YC Desk B7 写入范围与文件冲突"
 - [ ] **1.** 在测试文件加入下列断言。使用文件头约定的 Vitest 导入。
 
 ```ts
-import { deliveryKey } from "./Delivery.ts"
+import { deliveryKey } from "./Delivery.ts";
 test("B8 独立线程绑定和去重投递", () => {
-  expect(deliveryKey('r','m','a',1)).not.toBe(deliveryKey('r','m','b',1))
-  expect(deliveryKey('r','m','a',1)).not.toBe(deliveryKey('r','m','a',2))
-  expect(deliveryKey('r','m','a',1)).toBe(deliveryKey('r','m','a',1))
-})
+  expect(deliveryKey("r", "m", "a", 1)).not.toBe(deliveryKey("r", "m", "b", 1));
+  expect(deliveryKey("r", "m", "a", 1)).not.toBe(deliveryKey("r", "m", "a", 2));
+  expect(deliveryKey("r", "m", "a", 1)).toBe(deliveryKey("r", "m", "a", 1));
+});
 ```
 
 - [ ] **2.** 运行 `vp.cmd test run apps/server/src/team/Delivery.test.ts -t "B8 "`。预期因 deliveryKey 未定义或缺少导出而失败。
 - [ ] **3.** 在核心文件写入以下最小实现。
 
 ```ts
-export const deliveryKey=(room:string,message:string,member:string,attempt:number)=>
-  JSON.stringify([room,message,member,attempt])
+export const deliveryKey = (room: string, message: string, member: string, attempt: number) =>
+  JSON.stringify([room, message, member, attempt]);
 ```
 
 - [ ] **4.** 在 ThreadBridge.ts 加入队列入口。
 
 ```ts
-import type { ThreadManagementSendInput } from "../orchestration-v2/ThreadManagementService.ts"
-import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts"
-export const sendQueued=(tm:ThreadManagementService["Service"],input:ThreadManagementSendInput)=>
-  tm.sendToThread({...input,mode:"queue"})
+import type { ThreadManagementSendInput } from "../orchestration-v2/ThreadManagementService.ts";
+import { ThreadManagementService } from "../orchestration-v2/ThreadManagementService.ts";
+export const sendQueued = (
+  tm: ThreadManagementService["Service"],
+  input: ThreadManagementSendInput,
+) => tm.sendToThread({ ...input, mode: "queue" });
 ```
 
 - [ ] **5.** 新增 ThreadBridge，先将 threadId、创建 commandId 和发送 commandId 在事务中预留，使用不同命名空间，重放读取相同值。成员替换须先关闭旧绑定并归档历史。
@@ -640,44 +718,55 @@ git commit -m "YC Desk B8 独立线程绑定和去重投递"
 - [ ] **1.** 在测试文件加入下列断言。使用文件头约定的 Vitest 导入。
 
 ```ts
-import { ready } from "./ReadyTasks.ts"
+import { ready } from "./ReadyTasks.ts";
 test("B9 任务图、并行领取与验收", () => {
-  const a={id:'a',member:'1',deps:[],state:'queued'}
-  const b={...a,id:'b',member:'2'}
-  const c={...a,id:'c',deps:['a','b']}
-  expect(ready([a,b,c],2)).toEqual(['a','b'])
-  expect(ready([{...a,state:'accepted'},{...b,state:'accepted'},c],2)).toEqual(['c'])
-  expect(()=>ready([{...a,deps:['a']}],1)).toThrow('cycle')
-})
+  const a = { id: "a", member: "1", deps: [], state: "queued" };
+  const b = { ...a, id: "b", member: "2" };
+  const c = { ...a, id: "c", deps: ["a", "b"] };
+  expect(ready([a, b, c], 2)).toEqual(["a", "b"]);
+  expect(ready([{ ...a, state: "accepted" }, { ...b, state: "accepted" }, c], 2)).toEqual(["c"]);
+  expect(() => ready([{ ...a, deps: ["a"] }], 1)).toThrow("cycle");
+});
 ```
 
 - [ ] **2.** 运行 `vp.cmd test run apps/server/src/team/ReadyTasks.test.ts -t "B9 "`。预期因 ready 未定义或缺少导出而失败。
 - [ ] **3.** 在核心文件写入以下最小实现。
 
 ```ts
-type Job={id:string;member:string;deps:string[];state:string}
-export function ready(rows:readonly Job[],limit:number) {
-  const map=new Map(rows.map(j=>[j.id,j] as const)),done=new Set<string>(),path=new Set<string>()
-  if(map.size!==rows.length) throw Error("duplicate")
-  function visit(id:string) {
-    if(path.has(id)) throw Error("cycle")
-    if(done.has(id)) return
-    const j=map.get(id)
-    if(!j) throw Error("missing")
-    path.add(id)
-    j.deps.forEach(visit)
-    path.delete(id)
-    done.add(id)
+type Job = { id: string; member: string; deps: string[]; state: string };
+export function ready(rows: readonly Job[], limit: number) {
+  const map = new Map(rows.map((j) => [j.id, j] as const)),
+    done = new Set<string>(),
+    path = new Set<string>();
+  if (map.size !== rows.length) throw Error("duplicate");
+  function visit(id: string) {
+    if (path.has(id)) throw Error("cycle");
+    if (done.has(id)) return;
+    const j = map.get(id);
+    if (!j) throw Error("missing");
+    path.add(id);
+    j.deps.forEach(visit);
+    path.delete(id);
+    done.add(id);
   }
-  rows.forEach(j=>visit(j.id))
-  const busy=new Set(rows.filter(j=>["claimed","running","stopping","uncertain"].includes(j.state)).map(j=>j.member))
-  const out:string[]=[]
-  for(const j of rows) if(out.length<limit && j.state==="queued" && !busy.has(j.member)
-    && j.deps.every(id=>map.get(id)?.state==="accepted")) {
-    busy.add(j.member)
-    out.push(j.id)
-  }
-  return out
+  rows.forEach((j) => visit(j.id));
+  const busy = new Set(
+    rows
+      .filter((j) => ["claimed", "running", "stopping", "uncertain"].includes(j.state))
+      .map((j) => j.member),
+  );
+  const out: string[] = [];
+  for (const j of rows)
+    if (
+      out.length < limit &&
+      j.state === "queued" &&
+      !busy.has(j.member) &&
+      j.deps.every((id) => map.get(id)?.state === "accepted")
+    ) {
+      busy.add(j.member);
+      out.push(j.id);
+    }
+  return out;
 }
 ```
 
@@ -716,21 +805,21 @@ git commit -m "YC Desk B9 任务图、并行领取与验收"
 - [ ] **1.** 在测试文件加入下列断言。使用文件头约定的 Vitest 导入。
 
 ```ts
-import { wake } from "./Handoff.ts"
+import { wake } from "./Handoff.ts";
 test("B10 成员定向交接与循环保护", () => {
-  expect(wake('progress',0,4,false)).toBe(false)
-  expect(wake('mention',4,4,false)).toBe(false)
-  expect(wake('mention',1,4,true)).toBe(false)
-  expect(wake('review',2,4,false)).toBe(true)
-})
+  expect(wake("progress", 0, 4, false)).toBe(false);
+  expect(wake("mention", 4, 4, false)).toBe(false);
+  expect(wake("mention", 1, 4, true)).toBe(false);
+  expect(wake("review", 2, 4, false)).toBe(true);
+});
 ```
 
 - [ ] **2.** 运行 `vp.cmd test run apps/server/src/team/Handoff.test.ts apps/server/src/mcp/toolkits/orchestrator/tools.test.ts -t "B10 "`。预期因 wake 未定义或缺少导出而失败。
 - [ ] **3.** 在核心文件写入以下最小实现。
 
 ```ts
-export function wake(kind:string,depth:number,cap:number,seen:boolean) {
-  return !seen && depth>=0 && depth<cap && ["mention","ready","review"].includes(kind)
+export function wake(kind: string, depth: number, cap: number, seen: boolean) {
+  return !seen && depth >= 0 && depth < cap && ["mention", "ready", "review"].includes(kind);
 }
 ```
 
@@ -769,23 +858,23 @@ git commit -m "YC Desk B10 成员定向交接与循环保护"
 - [ ] **1.** 在测试文件加入下列断言。使用文件头约定的 Vitest 导入。
 
 ```ts
-import { reconcile } from "./Recovery.ts"
+import { reconcile } from "./Recovery.ts";
 test("B11 停止、改派和重启对账", () => {
-  expect(reconcile('stopping',true)).toBe('active')
-  expect(reconcile('missing',true)).toBe('uncertain')
-  expect(reconcile('neverSent',false)).toBe('dispatch')
-  expect(reconcile('cancelled',true)).toBe('terminal')
-})
+  expect(reconcile("stopping", true)).toBe("active");
+  expect(reconcile("missing", true)).toBe("uncertain");
+  expect(reconcile("neverSent", false)).toBe("dispatch");
+  expect(reconcile("cancelled", true)).toBe("terminal");
+});
 ```
 
 - [ ] **2.** 运行 `vp.cmd test run apps/server/src/team/Recovery.test.ts -t "B11 "`。预期因 reconcile 未定义或缺少导出而失败。
 - [ ] **3.** 在核心文件写入以下最小实现。
 
 ```ts
-export function reconcile(status:string,receipt:boolean) {
-  if(["running","stopping","queued"].includes(status)) return "active"
-  if(["completed","failed","cancelled"].includes(status)) return "terminal"
-  return !receipt && status==="neverSent" ? "dispatch":"uncertain"
+export function reconcile(status: string, receipt: boolean) {
+  if (["running", "stopping", "queued"].includes(status)) return "active";
+  if (["completed", "failed", "cancelled"].includes(status)) return "terminal";
+  return !receipt && status === "neverSent" ? "dispatch" : "uncertain";
 }
 ```
 
@@ -826,40 +915,61 @@ git commit -m "YC Desk B11 停止、改派和重启对账"
 - [ ] **1.** 在测试文件加入下列断言。使用文件头约定的 Vitest 导入。
 
 ```ts
-import { acceptScope } from "./DeskWire.ts"
+import { acceptScope } from "./DeskWire.ts";
 test("C12 接通本地 RPC、团队服务和事件重放", () => {
-  expect(acceptScope(true,true,'p','p')).toBe(true)
-  expect(acceptScope(false,true,'p','p')).toBe(false)
-  expect(acceptScope(true,true,'p','q')).toBe(false)
-  expect(acceptScope(true,false,'p','p')).toBe(false)
-})
+  expect(acceptScope(true, true, "p", "p")).toBe(true);
+  expect(acceptScope(false, true, "p", "p")).toBe(false);
+  expect(acceptScope(true, true, "p", "q")).toBe(false);
+  expect(acceptScope(true, false, "p", "p")).toBe(false);
+});
 ```
 
 - [ ] **2.** 运行 `vp.cmd test run packages/contracts/src/DeskWire.test.ts apps/server/src/ws.test.ts -t "C12 "`。预期因 acceptScope 未定义或缺少导出而失败。
 - [ ] **3.** 在核心文件写入以下最小实现。
 
 ```ts
-export function acceptScope(local:boolean,allowed:boolean,actual:string,requested:string) {
-  return local && allowed && actual===requested
+export function acceptScope(local: boolean, allowed: boolean, actual: string, requested: string) {
+  return local && allowed && actual === requested;
 }
 ```
 
 - [ ] **4.** 在 DeskWire.ts 加入 RPC 契约。
 
 ```ts
-import * as Schema from "effect/Schema"
-const scope={projectId:Schema.String,room:Schema.String}
-export const DeskCursor=Schema.Struct({...scope,after:Schema.Number})
-export const DeskCommand=Schema.Struct({...scope,requestId:Schema.String,revision:Schema.Number,
-  action:Schema.Literals(["draft","choose","post","assign","approve","policy","stop","resume","review"]),body:Schema.Json})
-export const DeskReceipt=Schema.Struct({id:Schema.String,revision:Schema.Number})
-export const DeskEvent=Schema.Struct({...scope,seq:Schema.Number,id:Schema.String,kind:Schema.String,body:Schema.Json})
-export const DeskError=Schema.Struct({code:Schema.String,message:Schema.String})
-export type DeskCursor=typeof DeskCursor.Type
-export type DeskCommand=typeof DeskCommand.Type
-export type DeskReceipt=typeof DeskReceipt.Type
-export type DeskEvent=typeof DeskEvent.Type
-export type DeskError=typeof DeskError.Type
+import * as Schema from "effect/Schema";
+const scope = { projectId: Schema.String, room: Schema.String };
+export const DeskCursor = Schema.Struct({ ...scope, after: Schema.Number });
+export const DeskCommand = Schema.Struct({
+  ...scope,
+  requestId: Schema.String,
+  revision: Schema.Number,
+  action: Schema.Literals([
+    "draft",
+    "choose",
+    "post",
+    "assign",
+    "approve",
+    "policy",
+    "stop",
+    "resume",
+    "review",
+  ]),
+  body: Schema.Json,
+});
+export const DeskReceipt = Schema.Struct({ id: Schema.String, revision: Schema.Number });
+export const DeskEvent = Schema.Struct({
+  ...scope,
+  seq: Schema.Number,
+  id: Schema.String,
+  kind: Schema.String,
+  body: Schema.Json,
+});
+export const DeskError = Schema.Struct({ code: Schema.String, message: Schema.String });
+export type DeskCursor = typeof DeskCursor.Type;
+export type DeskCommand = typeof DeskCommand.Type;
+export type DeskReceipt = typeof DeskReceipt.Type;
+export type DeskEvent = typeof DeskEvent.Type;
+export type DeskError = typeof DeskError.Type;
 ```
 
 - [ ] **5.** 将下方线格式定义在 DeskWire。action 必须再按动作 Schema 解码，禁止原样执行 JSON。注册 WS_METHODS.deskCommand 与 deskSubscribe、Rpc.make 和 RPC 组，错误联合包含 EnvironmentAuthorizationError。
@@ -898,21 +1008,21 @@ git commit -m "YC Desk C12 接通本地 RPC、团队服务和事件重放"
 - [ ] **1.** 在测试文件加入下列断言。使用文件头约定的 Vitest 导入。
 
 ```ts
-import { setupView } from "./SetupView.ts"
+import { setupView } from "./SetupView.ts";
 test("C13 第二版桌面外壳与首次组队", () => {
-  expect(setupView('new',false)).toBe('setup')
-  expect(setupView('solo',false)).toBe('solo')
-  expect(setupView('team',true)).toBe('setup')
-  expect(setupView('team',false)).toBe('team')
-})
+  expect(setupView("new", false)).toBe("setup");
+  expect(setupView("solo", false)).toBe("solo");
+  expect(setupView("team", true)).toBe("setup");
+  expect(setupView("team", false)).toBe("team");
+});
 ```
 
 - [ ] **2.** 运行 `vp.cmd test run apps/web/src/components/team/SetupView.test.ts apps/web/src/components/ChatView.browser.test.tsx -t "C13 "`。预期因 setupView 未定义或缺少导出而失败。
 - [ ] **3.** 在核心文件写入以下最小实现。
 
 ```ts
-export function setupView(mode:string,editing:boolean) {
-  return editing || (mode!=="solo" && mode!=="team") ? "setup":mode
+export function setupView(mode: string, editing: boolean) {
+  return editing || (mode !== "solo" && mode !== "team") ? "setup" : mode;
 }
 ```
 
@@ -952,19 +1062,25 @@ git commit -m "YC Desk C13 第二版桌面外壳与首次组队"
 - [ ] **1.** 在测试文件加入下列断言。使用文件头约定的 Vitest 导入。
 
 ```ts
-import { mergeEvents } from "./Timeline.ts"
+import { mergeEvents } from "./Timeline.ts";
 test("C14 群聊时间线、路由和权限控制", () => {
-  const a={id:'a',seq:3},b={id:'b',seq:7}
-  expect(mergeEvents([b],[a,b])).toEqual([a,b])
-})
+  const a = { id: "a", seq: 3 },
+    b = { id: "b", seq: 7 };
+  expect(mergeEvents([b], [a, b])).toEqual([a, b]);
+});
 ```
 
 - [ ] **2.** 运行 `vp.cmd test run apps/web/src/components/team/Timeline.test.ts apps/web/src/components/ChatView.browser.test.tsx -t "C14 "`。预期因 mergeEvents 未定义或缺少导出而失败。
 - [ ] **3.** 在核心文件写入以下最小实现。
 
 ```ts
-export function mergeEvents<T extends {seq:number;id:string}>(a:readonly T[],b:readonly T[]):T[] {
-  return [...new Map([...a,...b].map(x=>[x.id,x] as const)).values()].sort((x,y)=>x.seq-y.seq)
+export function mergeEvents<T extends { seq: number; id: string }>(
+  a: readonly T[],
+  b: readonly T[],
+): T[] {
+  return [...new Map([...a, ...b].map((x) => [x.id, x] as const)).values()].sort(
+    (x, y) => x.seq - y.seq,
+  );
 }
 ```
 
@@ -1003,24 +1119,24 @@ git commit -m "YC Desk C14 群聊时间线、路由和权限控制"
 - [ ] **1.** 在测试文件加入下列断言。使用文件头约定的 Vitest 导入。
 
 ```ts
-import { column } from "./Board.ts"
+import { column } from "./Board.ts";
 test("C15 看板和对话共用一份任务状态", () => {
-  expect(column('stopping')).toBe('running')
-  expect(column('accepted')).toBe('done')
-  expect(column('uncertain')).toBe('attention')
-  expect(column('review')).toBe('review')
-})
+  expect(column("stopping")).toBe("running");
+  expect(column("accepted")).toBe("done");
+  expect(column("uncertain")).toBe("attention");
+  expect(column("review")).toBe("review");
+});
 ```
 
 - [ ] **2.** 运行 `vp.cmd test run apps/web/src/components/team/Board.test.ts apps/web/src/components/ChatView.browser.test.tsx -t "C15 "`。预期因 column 未定义或缺少导出而失败。
 - [ ] **3.** 在核心文件写入以下最小实现。
 
 ```ts
-export function column(state:string) {
-  if(state==="accepted") return "done"
-  if(state==="review") return "review"
-  if(["running","stopping","claimed"].includes(state)) return "running"
-  return ["queued","blocked"].includes(state) ? "waiting":"attention"
+export function column(state: string) {
+  if (state === "accepted") return "done";
+  if (state === "review") return "review";
+  if (["running", "stopping", "claimed"].includes(state)) return "running";
+  return ["queued", "blocked"].includes(state) ? "waiting" : "attention";
 }
 ```
 
@@ -1059,18 +1175,18 @@ git commit -m "YC Desk C15 看板和对话共用一份任务状态"
 
 ```ts
 test("C16 双成员并行、停机与恢复验收", () => {
-  expect(overlap({start:1,end:4},{start:2,end:3})).toBe(true)
-  expect(overlap({start:1,end:2},{start:2,end:3})).toBe(false)
-})
+  expect(overlap({ start: 1, end: 4 }, { start: 2, end: 3 })).toBe(true);
+  expect(overlap({ start: 1, end: 2 }, { start: 2, end: 3 })).toBe(false);
+});
 ```
 
 - [ ] **2.** 运行 `vp.cmd test run apps/server/src/team/TeamFlow.test.ts apps/server/src/ws.test.ts apps/web/src/components/ChatView.browser.test.tsx -t "C16 "`。预期因 overlap 未定义或缺少导出而失败。
 - [ ] **3.** 在核心文件写入以下最小实现。
 
 ```ts
-type Span={start:number;end:number}
-function overlap(a:Span,b:Span) {
-  return Math.max(a.start,b.start)<Math.min(a.end,b.end)
+type Span = { start: number; end: number };
+function overlap(a: Span, b: Span) {
+  return Math.max(a.start, b.start) < Math.min(a.end, b.end);
 }
 ```
 
@@ -1098,30 +1214,43 @@ git commit -m "YC Desk C16 双成员并行、停机与恢复验收"
 C13–C15 的组件接收投影和回调，避免在渲染函数内创建线程。把以下类型放入 TeamShell.tsx。props 的 setup、conversation 和 board 分别由 TeamSetup、TeamConversation 和 TaskBoard 渲染。父容器持有草稿与订阅。未配置时仍可从编辑区返回引导页，不能落入单人分支。取自 i18n 的标签按 props 注入。
 
 ```tsx
-import type { ReactNode } from "react"
-export type ShellProps={
-  mode:"setup"|"solo"|"team"
-  tab:"conversation"|"board"
-  setup:ReactNode
-  solo:ReactNode
-  conversation:ReactNode
-  board:ReactNode
-  sidebar:ReactNode
-  labels:{conversation:string;board:string}
-  select:(tab:"conversation"|"board")=>void
-}
-export function TeamShell(p:ShellProps) {
-  if(p.mode==="solo") return <>{p.solo}</>
-  if(p.mode==="setup") return <>{p.setup}</>
-  return <div className="flex h-full min-w-0 bg-[#101113]">
-    <aside className="m-4 hidden w-[328px] shrink-0 rounded-2xl border border-white/10 bg-[#151618] lg:block">{p.sidebar}</aside>
-    <section className="mx-auto flex min-w-0 max-w-[900px] flex-1 flex-col">
-      <nav>{(["conversation","board"] as const).map(tab=>
-        <button key={tab} type="button" aria-pressed={tab===p.tab}
-          onClick={()=>p.select(tab)}>{p.labels[tab]}</button>)}</nav>
-      {p.tab==="conversation"?p.conversation:p.board}
-    </section>
-  </div>
+import type { ReactNode } from "react";
+export type ShellProps = {
+  mode: "setup" | "solo" | "team";
+  tab: "conversation" | "board";
+  setup: ReactNode;
+  solo: ReactNode;
+  conversation: ReactNode;
+  board: ReactNode;
+  sidebar: ReactNode;
+  labels: { conversation: string; board: string };
+  select: (tab: "conversation" | "board") => void;
+};
+export function TeamShell(p: ShellProps) {
+  if (p.mode === "solo") return <>{p.solo}</>;
+  if (p.mode === "setup") return <>{p.setup}</>;
+  return (
+    <div className="flex h-full min-w-0 bg-[#101113]">
+      <aside className="m-4 hidden w-[328px] shrink-0 rounded-2xl border border-white/10 bg-[#151618] lg:block">
+        {p.sidebar}
+      </aside>
+      <section className="mx-auto flex min-w-0 max-w-[900px] flex-1 flex-col">
+        <nav>
+          {(["conversation", "board"] as const).map((tab) => (
+            <button
+              key={tab}
+              type="button"
+              aria-pressed={tab === p.tab}
+              onClick={() => p.select(tab)}
+            >
+              {p.labels[tab]}
+            </button>
+          ))}
+        </nav>
+        {p.tab === "conversation" ? p.conversation : p.board}
+      </section>
+    </div>
+  );
 }
 ```
 
@@ -1129,47 +1258,60 @@ export function TeamShell(p:ShellProps) {
 
 ```tsx
 it("keeps an unconfigured workspace behind setup", async () => {
-  await using _app = await render(<TeamShell mode="setup" tab="conversation"
-    setup={<button>组队</button>} solo={<button>发送</button>}
-    conversation={null} board={null} sidebar={null}
-    labels={{conversation:"对话",board:"看板"}} select={()=>{}} />)
-  await expect.element(page.getByRole("button",{name:"组队"})).toBeVisible()
-  await expect.element(page.getByRole("button",{name:"发送"})).not.toBeInTheDocument()
-})
+  await using _app = await render(
+    <TeamShell
+      mode="setup"
+      tab="conversation"
+      setup={<button>组队</button>}
+      solo={<button>发送</button>}
+      conversation={null}
+      board={null}
+      sidebar={null}
+      labels={{ conversation: "对话", board: "看板" }}
+      select={() => {}}
+    />,
+  );
+  await expect.element(page.getByRole("button", { name: "组队" })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "发送" })).not.toBeInTheDocument();
+});
 ```
 
 B9 与 C16 共享下列可控探针。将 start 作为线程适配器实际开始处理请求时的回调，而非发出 RPC 时的回调。集成测试启动两个同实例的不同成员，依次等待 entered、释放、两条终态。把测试层的 Provider 事件映射为 start("a") 和 start("b")。只有一个成员获调度时测试应因自身超时失败，清理时必须解除闸门。禁止睡眠猜测并发。
 
 ```ts
 function makeProbe() {
-  const both = Promise.withResolvers<void>()
-  const release = Promise.withResolvers<void>()
-  const starts = new Map<string,number>()
-  const spans = new Map<string,{start:number;end:number}>()
-  let seq=0
-  return {entered:both.promise,release:()=>release.resolve(),spans,
-    async start(id:string) {
-      if(starts.has(id)) throw Error("duplicate run")
-      const start=++seq
-      starts.set(id,start)
-      if(starts.size===2) both.resolve()
-      await release.promise
-      spans.set(id,{start,end:++seq})
-    }}
+  const both = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const starts = new Map<string, number>();
+  const spans = new Map<string, { start: number; end: number }>();
+  let seq = 0;
+  return {
+    entered: both.promise,
+    release: () => release.resolve(),
+    spans,
+    async start(id: string) {
+      if (starts.has(id)) throw Error("duplicate run");
+      const start = ++seq;
+      starts.set(id, start);
+      if (starts.size === 2) both.resolve();
+      await release.promise;
+      spans.set(id, { start, end: ++seq });
+    },
+  };
 }
 ```
 
 ## 结束检查与追溯
 
-| 设计节 | 任务 | 必须能出示的证据 |
-| --- | --- | --- |
-| §1 产品边界 | A1、C16 | 双开、锁、数据库目录、原更新源关闭、单人回归 |
-| §2 工作区 | A2–A4、C13 | 无候选、可跳过、重新组队、首条只发一次 |
-| §3 执行边界 | B8、C12 | 无活动父线程也能投递，原委派校验未放宽 |
-| §4 并行与交接 | B5、B8–B11、C14–C16 | 两个相交运行区间、一次交接、依赖验收、汇总唯一 |
-| §5 权限与故障 | B6、B7、B11 | 降权拦截、冲突保护、恢复错误不重放 |
-| §6 记忆与工具 | A3、B6、B10 | 最小上下文、工具白名单、无新长期自动写入 |
-| §7–8 界面与验收 | C13–C16 | 第二版视觉基准、失败证据、真实与模拟分开 |
+| 设计节          | 任务                | 必须能出示的证据                               |
+| --------------- | ------------------- | ---------------------------------------------- |
+| §1 产品边界     | A1、C16             | 双开、锁、数据库目录、原更新源关闭、单人回归   |
+| §2 工作区       | A2–A4、C13          | 无候选、可跳过、重新组队、首条只发一次         |
+| §3 执行边界     | B8、C12             | 无活动父线程也能投递，原委派校验未放宽         |
+| §4 并行与交接   | B5、B8–B11、C14–C16 | 两个相交运行区间、一次交接、依赖验收、汇总唯一 |
+| §5 权限与故障   | B6、B7、B11         | 降权拦截、冲突保护、恢复错误不重放             |
+| §6 记忆与工具   | A3、B6、B10         | 最小上下文、工具白名单、无新长期自动写入       |
+| §7–8 界面与验收 | C13–C16             | 第二版视觉基准、失败证据、真实与模拟分开       |
 
 - [ ] 运行以下检查，在验收文件记录各自退出码。只比较本轮相对设计提交的改动，另在推送前运行仓库要求的默认检查。不要为消除已知 Windows EPERM 跳过断言。
 - [ ] 在原版仍在运行时只启动隔离的 YC Desk 实例，确认旧应用协议和用户数据不变。只有完成桌面场景才能称为可用。

@@ -1,6 +1,7 @@
 import {
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
+  OrchestratorMcpClientRequestId,
   OrchestrationV2StopWorkflowInput,
   OrchestratorMcpEnvironmentLinkInput,
   OrchestratorMcpEnvironmentLinkResult,
@@ -52,6 +53,7 @@ import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import * as ThreadHandoff from "../../../peer/handoff/ThreadHandoff.ts";
+import * as TeamRelay from "../../../team/TeamRelay.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
@@ -302,6 +304,25 @@ const ThreadSendTool = Tool.make("t3_thread_send", {
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
 
+const TeamSendTool = Tool.make("yc_team_send", {
+  description:
+    "Send a directed handoff to one team member by their roster id. The server resolves your member id, room, and workspace from your authenticated thread; it is never taken from this input. Only `mention`, `ready`, and `review` wake the target; a plain `progress`/text message is display-only and a literal `@` in `text` never names a target. Pass `replyTo` with the prior handoff event id so the server accumulates relay depth; it pauses the chain at the cap and asks the user to intervene.",
+  parameters: Schema.Struct({
+    targetMemberId: TrimmedNonEmptyString,
+    text: TrimmedNonEmptyString,
+    replyTo: Schema.optional(TrimmedNonEmptyString),
+    clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+  }),
+  success: TeamRelay.TeamRelayReceiptSchema,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Send to a team member")
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.OpenWorld, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 const ThreadWaitTool = Tool.make("t3_thread_wait", {
   description:
     "Wait for a thread's run. No `runId`: latest. Idle: at once. On timeout, with `next` end your turn; without, call again.",
@@ -413,6 +434,7 @@ export const OrchestratorToolkit = Toolkit.make(
   ThreadReadTool,
   ThreadUpdateTool,
   ThreadSendTool,
+  TeamSendTool,
   ThreadWaitTool,
   ThreadInterruptTool,
   ThreadForceStopTool,
