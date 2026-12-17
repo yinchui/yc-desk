@@ -20,6 +20,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -192,6 +193,29 @@ const decodeEventBody = Schema.decodeUnknownSync(Schema.Json);
 const decodeRosterUnknown = Schema.decodeUnknownSync(DeskRoster);
 const encodeJsonString = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
+/** How often the live publisher scans scopes with active subscribers. */
+const SCAN_INTERVAL = "100 millis";
+
+/**
+ * A canonical, key-order-insensitive identity for a decoded command body: a retry whose
+ * body reorders keys or smuggles extra fields decodes to the same value and replays the
+ * original receipt instead of conflicting.
+ */
+export const stableStringify = (value: unknown): string => {
+  const sort = (item: unknown): unknown => {
+    if (Array.isArray(item)) return item.map(sort);
+    if (typeof item === "object" && item !== null) {
+      return Object.fromEntries(
+        Object.keys(item)
+          .sort()
+          .map((key) => [key, sort((item as Record<string, unknown>)[key])]),
+      );
+    }
+    return item;
+  };
+  return JSON.stringify(sort(value));
+};
+
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const store = yield* TeamStore.TeamStore;
@@ -209,7 +233,59 @@ const make = Effect.gen(function* () {
   // watermark never skips a committed row (single-writer SQLite commits in seq order).
   const events = yield* PubSub.unbounded<DeskEvent>();
   const publishMutex = yield* Semaphore.make(1);
-  const watermarkRefs = new Map<string, Ref.Ref<number>>();
+
+  // Per-scope tail publisher state: command completion and the background scan advance one
+  // watermark, so every writer's row reaches active subscribers once (restart republishes
+  // are dropped by the live seq filter; the deferral owners live in runtimeLayer.ts).
+  type ScopeRegistration = {
+    readonly workspace: string;
+    readonly room: string;
+    readonly projectId: string;
+    readonly watermark: Ref.Ref<number>;
+  };
+  const scopeRegistrations = new Map<string, ScopeRegistration>();
+  const scopeKey = (workspace: string, room: string) => `${workspace}\u0000${room}`;
+
+  const registrationFor = (workspace: string, room: string, projectId: string, floor: number) =>
+    Effect.suspend(() => {
+      const key = scopeKey(workspace, room);
+      const existing = scopeRegistrations.get(key);
+      if (existing !== undefined) return Effect.succeed(existing);
+      return Effect.gen(function* () {
+        const watermark = yield* Ref.make(floor);
+        const registration: ScopeRegistration = {
+          workspace,
+          room,
+          projectId,
+          watermark,
+        };
+        scopeRegistrations.set(key, registration);
+        return registration;
+      });
+    });
+
+  /** Publishes every committed row after the registration's watermark; receipts are skipped. */
+  const scanRegistration = Effect.fn("TeamService.scanRegistration")(function* (
+    registration: ScopeRegistration,
+  ) {
+    const watermark = yield* Ref.get(registration.watermark);
+    const rows = yield* sql<{
+      readonly seq: number;
+      readonly id: string;
+      readonly body: string;
+    }>`SELECT seq, id, body FROM yc_event
+         WHERE workspace = ${registration.workspace} AND room = ${registration.room}
+           AND seq > ${watermark}
+         ORDER BY seq`;
+    for (const row of rows) {
+      if (row.id.startsWith(RECEIPT_PREFIX)) continue;
+      yield* PubSub.publish(events, eventOf(registration.projectId, registration.room, row));
+    }
+    const last = rows[rows.length - 1]?.seq;
+    if (last !== undefined && last > watermark) {
+      yield* Ref.set(registration.watermark, last);
+    }
+  });
 
   const eventOf = (
     projectId: string,
@@ -227,33 +303,12 @@ const make = Effect.gen(function* () {
     };
   };
 
-  const watermarkFor = (key: string) =>
-    Effect.suspend(() => {
-      const existing = watermarkRefs.get(key);
-      return existing !== undefined
-        ? Effect.succeed(existing)
-        : Ref.make(0).pipe(Effect.tap((ref) => Effect.sync(() => watermarkRefs.set(key, ref))));
-    });
-
-  /** Publishes every row committed since the last scan; receipt rows are skipped. */
-  const publishNew = (scope: TeamStore.TeamScope, projectId: ProjectId) =>
+  /** Publishes every row committed after `floor` (the pre-command high water). */
+  const publishNew = (scope: TeamStore.TeamScope, projectId: string, floor: number) =>
     publishMutex.withPermit(
       Effect.gen(function* () {
-        const ref = yield* watermarkFor(`${scope.workspace}\u0000${scope.room}`);
-        const watermark = yield* Ref.get(ref);
-        const rows = yield* sql<{
-          readonly seq: number;
-          readonly id: string;
-          readonly body: string;
-        }>`SELECT seq, id, body FROM yc_event
-           WHERE workspace = ${scope.workspace} AND room = ${scope.room} AND seq > ${watermark}
-           ORDER BY seq`;
-        for (const row of rows) {
-          if (row.id.startsWith(RECEIPT_PREFIX)) continue;
-          yield* PubSub.publish(events, eventOf(projectId, scope.room, row));
-        }
-        const last = rows[rows.length - 1]?.seq;
-        if (last !== undefined && last > watermark) yield* Ref.set(ref, last);
+        const registration = yield* registrationFor(scope.workspace, scope.room, projectId, floor);
+        yield* scanRegistration(registration);
       }),
     );
 
@@ -368,8 +423,17 @@ const make = Effect.gen(function* () {
               "The roster is not valid against the ready local provider instances.",
             );
           }
-          yield* store.saveRoster(workspace, input.revision, encodeJsonString(body.roster));
-          yield* store.decide(workspace, input.revision + 1, "confirm");
+          const rosterJson = encodeJsonString(body.roster);
+          const record = yield* store.setup(workspace);
+          if (record !== undefined && record.roster === rosterJson) {
+            // The roster write of an interrupted earlier attempt is already durable:
+            // continue the confirm from the current revision instead of failing on the
+            // bumped revision (crash window between saveRoster and decide).
+            yield* store.decide(workspace, record.revision, "confirm");
+          } else {
+            yield* store.saveRoster(workspace, input.revision, rosterJson);
+            yield* store.decide(workspace, input.revision + 1, "confirm");
+          }
         } else {
           yield* store.decide(workspace, input.revision, body.choice);
         }
@@ -406,6 +470,10 @@ const make = Effect.gen(function* () {
         if (modelSelection === null) return yield* receipt();
         const projectId = ProjectId.make(input.projectId);
         const delivery = Effect.gen(function* () {
+          // Note: simple posts deliver to every resolved recipient, while Scheduler's own
+          // direct path targets only the leader/single member; and isSimple's <=200-char
+          // '?' heuristic classifies the text as a read-only direct delivery (B9's rule) —
+          // a short imperative question could pass as "simple". C13+ may refine the heuristic.
           if (Scheduler.isSimple(body.text)) {
             yield* Effect.forEach(
               resolved,
@@ -508,12 +576,16 @@ const make = Effect.gen(function* () {
             taskId: body.taskId,
           });
         }
+        // Task-scoped actions resolve the task revision server-side: the client's revision
+        // field names the workspace revision and cannot track task revisions, so requiring
+        // it would deterministically fail every real assignment.
+        const current = yield* store.readTask(scope, body.taskId);
         yield* recovery.reassign({
           scope,
           environmentId,
           projectId,
           taskId: body.taskId,
-          revision: input.revision,
+          revision: current.revision,
           member: body.memberId,
         });
         return yield* receipt();
@@ -596,14 +668,22 @@ const make = Effect.gen(function* () {
         const body = yield* decodeDeskActionBody("review", input.body).pipe(
           Effect.mapError(toDeskError),
         );
-        // Reviewer authorization: the caller is the authenticated local user of this
-        // environment (every desk command is); the body carries no identity and any
-        // smuggled actor field was dropped by decoding, so no shadow identity is accepted.
+        // Reviewer rule: `task.reviewer` is advisory; the only authorized reviewer is the
+        // authenticated local user. Members/agents have no desk review entry, the body
+        // carries no identity, and smuggled actor fields were dropped by decoding.
+        const task = yield* store.readTask(scope, body.taskId);
+        if (task.attempt !== body.attempt) {
+          return yield* deskFailure(
+            "stale",
+            `Task ${body.taskId} is at attempt ${task.attempt}, not ${body.attempt}; re-read before reviewing.`,
+          );
+        }
+        // The task revision is resolved server-side for the same reason as assign.
         yield* scheduler.review({
           scope,
           taskId: body.taskId,
-          attempt: body.attempt,
-          revision: input.revision,
+          attempt: task.attempt,
+          revision: task.revision,
           accepted: body.accepted,
           opinion: body.opinion,
         });
@@ -662,18 +742,29 @@ const make = Effect.gen(function* () {
       }
       const scope: TeamStore.TeamScope = { workspace, room: input.room };
 
-      // Idempotency by requestId: the same body replays the original receipt; a different
-      // body conflicts; an unfinished earlier attempt re-executes.
-      const canonical = encodeJsonString({
+      // The decoded body is the idempotency identity: a retry whose body reorders keys or
+      // smuggles extra fields decodes to the same value and replays instead of conflicting.
+      const decoded = yield* decodeDeskActionBody(input.action, input.body).pipe(
+        Effect.mapError(toDeskError),
+      );
+      const canonical = stableStringify({
         action: input.action,
-        body: input.body,
-        revision: input.revision,
+        body: decoded,
       });
       const receiptId = `${RECEIPT_PREFIX}${input.requestId}`;
-      const existing = yield* sql<{ readonly body: string }>`
-        SELECT body FROM yc_event
-        WHERE workspace = ${workspace} AND room = ${input.room} AND id = ${receiptId}`;
-      if (existing.length > 0) {
+      // Atomically claim the receipt: only the inserting executor proceeds, so concurrent
+      // duplicates never execute side effects twice. A loser sees the winner's row and
+      // gets a consistent replay (done), in-progress (pending), or conflict response.
+      const claimed = yield* sql<{ readonly id: string }>`
+        INSERT INTO yc_event (workspace, room, id, body)
+        VALUES (${workspace}, ${input.room}, ${receiptId},
+          ${encodeJsonString({ type: "receipt", canonical })})
+        ON CONFLICT(workspace, room, id) DO NOTHING
+        RETURNING id`;
+      if (claimed.length === 0) {
+        const existing = yield* sql<{ readonly body: string }>`
+          SELECT body FROM yc_event
+          WHERE workspace = ${workspace} AND room = ${input.room} AND id = ${receiptId}`;
         const stored = parseReceipt(existing[0]!.body);
         if (stored === null || stored.canonical !== canonical) {
           return yield* deskFailure(
@@ -682,23 +773,49 @@ const make = Effect.gen(function* () {
           );
         }
         if (stored.receipt !== null) return stored.receipt;
-      } else {
-        yield* sql`
-          INSERT INTO yc_event (workspace, room, id, body)
-          VALUES (${workspace}, ${input.room}, ${receiptId},
-            ${encodeJsonString({ type: "receipt", canonical })})
-          ON CONFLICT(workspace, room, id) DO NOTHING`;
+        // An in-flight (or crash-stranded) receipt: never re-run side effects. Recovery is
+        // to re-issue the same action with a fresh requestId; every action is idempotent or
+        // absolute-state, and choose probes the already-saved roster.
+        return yield* deskFailure(
+          "pending",
+          `Team command ${input.requestId} is still being applied; retry shortly.`,
+        );
       }
 
       // An authenticated user turn boundary restarts the room's auto-relay chain.
       yield* relay.reset(scope);
 
-      const receipt = yield* dispatch(input, context, scope, environmentId);
+      const floor =
+        (yield* sql<{ readonly max: number | null }>`
+            SELECT MAX(seq) AS max FROM yc_event
+            WHERE workspace = ${workspace} AND room = ${input.room}`)[0]?.max ?? 0;
+
+      const outcome = yield* dispatch(input, context, scope, environmentId).pipe(
+        Effect.map((receipt) => ({ kind: "ok" as const, receipt })),
+        Effect.catch((error) => Effect.succeed({ kind: "error" as const, error })),
+      );
+      if (outcome.kind === "error") {
+        // Deterministic failures leave no partial side effects (each store call is its own
+        // transaction and choose's two-step write is probe-safe), so the receipt is removed
+        // and a retry may re-execute. A crash before this point leaves a pending receipt,
+        // which retries surface as "pending" instead of re-running side effects.
+        yield* sql`
+          DELETE FROM yc_event
+          WHERE workspace = ${workspace} AND room = ${input.room} AND id = ${receiptId}`.pipe(
+          Effect.catch(() => Effect.void),
+        );
+        return yield* Effect.fail(toDeskError(outcome.error));
+      }
+
       yield* sql`
-        UPDATE yc_event SET body = ${encodeJsonString({ type: "receipt", canonical, receipt })}
+        UPDATE yc_event SET body = ${encodeJsonString({
+          type: "receipt",
+          canonical,
+          receipt: outcome.receipt,
+        })}
         WHERE workspace = ${workspace} AND room = ${input.room} AND id = ${receiptId}`;
-      yield* publishNew(scope, projectId);
-      return receipt;
+      yield* publishNew(scope, input.projectId, floor);
+      return outcome.receipt;
     }).pipe(Effect.mapError(toDeskError));
   });
 
@@ -726,6 +843,24 @@ const make = Effect.gen(function* () {
           WHERE workspace = ${workspace} AND room = ${cursor.room}`;
         const highWater = highWaterRow[0]?.max ?? 0;
         const after = Math.max(0, Math.trunc(cursor.after));
+        // Join the scope's tail publisher: rows committed after this high water reach the
+        // bus from any writer (commands, relay, policy, direct writes). Rows at or below it
+        // are replayed below or dropped by the live seq filter, so nothing doubles or gaps.
+        const registration = yield* registrationFor(
+          workspace,
+          cursor.room,
+          cursor.projectId,
+          highWater,
+        );
+        // A per-subscription tail scanner lives and dies with this stream's scope, so a
+        // non-command writer's rows reach the live subscriber (deterministic: tests advance
+        // the TestClock instead of sleeping).
+        yield* Effect.forkScoped(
+          scanRegistration(registration).pipe(
+            Effect.ignore,
+            Effect.repeat(Schedule.spaced(SCAN_INTERVAL)),
+          ),
+        );
         const history = yield* sql<{
           readonly seq: number;
           readonly id: string;

@@ -285,16 +285,16 @@ const layerThreadManagementProvided = ThreadManagementService.layerWithLegacyImp
   ),
 );
 
-// C12: one team graph per runtime. Scheduler capabilities fail closed: no local CLI
-// driver is assumed to enforce file isolation or provider policy, so a writing task
-// awaits an isolated worktree instead of ever touching the shared tree directly
-// (physical isolation/worktree provisioning itself is deferred to C13+).
-const layerSchedulerRuntimeFailClosed = Layer.succeed(TeamScheduler.SchedulerRuntime, {
+// C12 team runtime: 4 machine / 2 per-instance slots so dual members run in the real app.
+// Enforcement stays fail-closed: no local CLI driver is assumed to enforce file isolation
+// or provider policy, so a writing task awaits an isolated worktree (never a shared-tree
+// write). Deferred wiring owners/procedures are recorded in task-12-report.md.
+export const layerTeamSchedulerRuntime = Layer.succeed(TeamScheduler.SchedulerRuntime, {
   wholeMachineSlots: Effect.fn("SchedulerRuntime.wholeMachineSlots")(function* () {
-    return yield* Effect.succeed(1);
+    return yield* Effect.succeed(4);
   }),
   perInstanceSlots: Effect.fn("SchedulerRuntime.perInstanceSlots")(function* (_instance: string) {
-    return yield* Effect.succeed(1);
+    return yield* Effect.succeed(2);
   }),
   isolationEnforced: Effect.fn("SchedulerRuntime.isolationEnforced")(function* () {
     return yield* Effect.succeed(false);
@@ -309,6 +309,9 @@ const layerSchedulerRuntimeFailClosed = Layer.succeed(TeamScheduler.SchedulerRun
     });
   }),
 });
+
+/** C13+ replaces this with a real local-instance planner; the manual breakdown fallback stays. */
+export const layerTeamPlanner = TeamScheduler.plannerUnavailable;
 
 const layerTeamStoreProvided = Layer.mergeAll(
   TeamStore.layer,
@@ -333,8 +336,8 @@ export const layerTeam = TeamService.layer.pipe(
           Layer.mergeAll(
             layerTeamStoreProvided,
             layerTeamThreadBridgeProvided,
-            TeamScheduler.plannerUnavailable,
-            layerSchedulerRuntimeFailClosed,
+            layerTeamPlanner,
+            layerTeamSchedulerRuntime,
           ),
         ),
       ),

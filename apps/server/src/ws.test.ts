@@ -22,6 +22,7 @@ import {
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
+  decodeDeskActionBody,
   NodeId,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
@@ -7192,8 +7193,8 @@ const makeDeskFakeTm = (state: DeskFakeState) => {
 };
 
 const deskSchedulerRuntimeFailClosed = Layer.succeed(TeamScheduler.SchedulerRuntime, {
-  wholeMachineSlots: () => Effect.succeed(1),
-  perInstanceSlots: () => Effect.succeed(1),
+  wholeMachineSlots: () => Effect.succeed(4),
+  perInstanceSlots: () => Effect.succeed(2),
   isolationEnforced: () => Effect.succeed(false),
   providerCapability: () =>
     Effect.succeed({ runtimeMode: false, toolAllowlist: false, resourceBounds: false }),
@@ -7321,12 +7322,13 @@ const seedDeskWorkspace = (
   mode: "new" | "solo" | "team",
   memberIds: readonly string[],
   revision = 0,
+  roster: string | null = deskRosterJson(memberIds),
 ) =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* sql`
       INSERT INTO yc_workspace (workspace, revision, mode, policy, roster)
-      VALUES (${workspace}, ${revision}, ${mode}, '{}', ${deskRosterJson(memberIds)})`;
+      VALUES (${workspace}, ${revision}, ${mode}, '{}', ${roster})`;
   });
 
 const layerDeskRpcTest = Layer.mergeAll(
@@ -7434,6 +7436,12 @@ it.effect("C12 缺失权限与非本地会话被拒绝", () =>
       Effect.flip,
     );
     assert.strictEqual((remoteError as { readonly code?: string }).code, "scope");
+    const remoteSub = yield* remote[WS_METHODS.deskSubscribe]({
+      projectId: "desk-project",
+      room: DESK_ROOM,
+      after: 0,
+    }).pipe(Stream.runDrain, Effect.flip);
+    assert.strictEqual((remoteSub as { readonly code?: string }).code, "scope");
 
     // The local desktop without the operate scope: rejected by the RPC authorization.
     const bare = yield* makeDeskClient({
@@ -7531,7 +7539,8 @@ it.effect("C12 无效 roster 确认被拒绝，有效确认成功并消费待发
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
-    yield* seedDeskWorkspace(workspaceA, "new", ["m1"]);
+    // A roster-less workspace takes the fresh saveRoster + decide path on confirm.
+    yield* seedDeskWorkspace(workspaceA, "new", ["m1"], 0, null);
     yield* sql`
       INSERT INTO yc_request (workspace, room, id, body, state)
       VALUES (${workspaceA}, ${DESK_ROOM}, 'pending-1', '{}', 'pending')`;
@@ -7578,6 +7587,20 @@ it.effect("C12 无效 roster 确认被拒绝，有效确认成功并消费待发
     assert.strictEqual(record[0]?.revision, 2);
     assert.strictEqual(receipt.revision, 2);
     assert.strictEqual(record[0]?.state, "team-ready");
+
+    // The crash-window probe: a retried confirm finds the roster already durable and
+    // continues from the current revision instead of conflicting.
+    const retried = yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "choose-retry",
+        action: "choose",
+        body: { choice: "confirm", roster: deskRoster(["m1"]) },
+      }),
+    );
+    const after = yield* sql<{ readonly revision: number }>`
+      SELECT revision FROM yc_workspace WHERE workspace = ${workspaceA}`;
+    assert.strictEqual(after[0]?.revision, 3);
+    assert.strictEqual(retried.revision, 3);
   }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
 );
 
@@ -7614,5 +7637,287 @@ it.effect("C12 review 只接受认证用户且忽略影子身份", () =>
       SELECT body FROM yc_task WHERE workspace = ${workspaceA} AND room = ${DESK_ROOM} AND id = 'task:t1'`;
     assert.strictEqual((JSON.parse(task[0]!.body) as { readonly state: string }).state, "accepted");
     assert.strictEqual(receipt.id, "req-1");
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
+const deskTaskJson = (
+  title: string,
+  member: string,
+  state: string,
+  reviewer: string | null = null,
+) =>
+  JSON.stringify({
+    title,
+    member,
+    deps: [],
+    reviewer,
+    files: [],
+    state,
+    attempt: 1,
+    artifact: null,
+    error: null,
+  });
+
+it.effect("C12 任务动作使用服务端任务修订号并拒绝过期尝试", () =>
+  Effect.gen(function* () {
+    const state = makeDeskFakeState();
+    const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    const sql = yield* SqlClient.SqlClient;
+    const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
+    // Diverged revisions: the workspace sits at revision 2 while tasks start at revision 0.
+    yield* seedDeskWorkspace(workspaceA, "team", ["m1", "m2"], 2);
+    yield* sql`INSERT INTO yc_task (workspace, room, id, revision, body)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'task:t1', 0, ${deskTaskJson("T1", "m1", "queued")})`;
+    yield* sql`INSERT INTO yc_task (workspace, room, id, revision, body)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'task:t2', 0, ${deskTaskJson("T2", "m1", "review", "m1")})`;
+
+    // A deterministic validation failure cleans up its receipt, so a corrected retry with
+    // the SAME requestId proceeds instead of conflicting.
+    const bad = yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "assign-1",
+        revision: 2,
+        action: "assign",
+        body: { taskId: "t1", memberId: "ghost", deps: [], files: [], reviewer: null },
+      }),
+    ).pipe(Effect.flip);
+    assert.strictEqual((bad as { readonly code?: string }).code, "member");
+
+    // assign: the client's revision (2) differs from the task revision (0); the server
+    // resolves the task revision itself, so the assignment succeeds.
+    const assigned = yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "assign-1",
+        revision: 2,
+        action: "assign",
+        body: { taskId: "t1", memberId: "m2", deps: [], files: [], reviewer: null },
+      }),
+    );
+    assert.strictEqual(assigned.id, "assign-1");
+    const t1 = yield* sql<{ readonly body: string }>`
+      SELECT body FROM yc_task WHERE workspace = ${workspaceA} AND room = ${DESK_ROOM} AND id = 'task:t1'`;
+    const t1Body = JSON.parse(t1[0]!.body) as {
+      readonly member: string;
+      readonly attempt: number;
+      readonly state: string;
+    };
+    assert.strictEqual(t1Body.member, "m2");
+    assert.strictEqual(t1Body.attempt, 2);
+    assert.strictEqual(t1Body.state, "queued");
+
+    // review: task.reviewer (m1) is advisory; the authenticated local user is the final
+    // reviewer, and the task revision is server-resolved as with assign.
+    const reviewed = yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "review-1",
+        revision: 2,
+        action: "review",
+        body: { taskId: "t2", attempt: 1, accepted: true, opinion: "ok" },
+      }),
+    );
+    assert.strictEqual(reviewed.id, "review-1");
+    const t2 = yield* sql<{ readonly body: string }>`
+      SELECT body FROM yc_task WHERE workspace = ${workspaceA} AND room = ${DESK_ROOM} AND id = 'task:t2'`;
+    assert.strictEqual((JSON.parse(t2[0]!.body) as { readonly state: string }).state, "accepted");
+
+    // A stale attempt is rejected before any store call.
+    const stale = yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "review-2",
+        revision: 2,
+        action: "review",
+        body: { taskId: "t2", attempt: 3, accepted: false, opinion: "no" },
+      }),
+    ).pipe(Effect.flip);
+    assert.strictEqual((stale as { readonly code?: string }).code, "stale");
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
+it.effect("C12 非命令直写事件实时送达且恰好一次", () =>
+  Effect.gen(function* () {
+    const state = makeDeskFakeState();
+    const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    const sql = yield* SqlClient.SqlClient;
+    const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
+    yield* seedDeskWorkspace(workspaceA, "team", ["m1"]);
+    yield* client[WS_METHODS.deskCommand](deskCommandPayload({ requestId: "base-1" }));
+
+    const pull = yield* Stream.toPull(
+      client[WS_METHODS.deskSubscribe]({ projectId: "desk-project", room: DESK_ROOM, after: 0 }),
+    );
+    const base = Array.from(yield* pull)[0]!;
+    assert.strictEqual(base.id, "post:base-1");
+
+    // A direct non-command write (as Handoff/PolicyStore/TeamStore perform) reaches the
+    // live subscriber through the tail publisher, without a resubscribe.
+    yield* sql`INSERT INTO yc_event (workspace, room, id, body)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'direct-1',
+        '{"type":"handoff","kind":"mention","target":"m1","sender":"m1","text":"hi","replyTo":null,"depth":0}')`;
+    yield* TestClock.adjust("1 second");
+    const direct = Array.from(yield* pull)[0]!;
+    assert.strictEqual(direct.id, "direct-1");
+    assert.strictEqual(direct.kind, "handoff");
+
+    // The next flush publishes only the new row: had direct-1 been duplicated, this pull
+    // would return it again instead of direct-2.
+    yield* sql`INSERT INTO yc_event (workspace, room, id, body)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'direct-2',
+        '{"type":"progress","target":"m1","sender":"m1","text":"ok","replyTo":null,"depth":0}')`;
+    yield* TestClock.adjust("1 second");
+    const second = Array.from(yield* pull)[0]!;
+    assert.strictEqual(second.id, "direct-2");
+    assert.strictEqual(second.kind, "progress");
+
+    // Receipt rows stay filtered from the live path too.
+    const receipts = yield* sql<{ readonly count: number }>`
+      SELECT COUNT(*) AS count FROM yc_event WHERE workspace = ${workspaceA} AND id LIKE 'receipt:%'`;
+    assert.strictEqual(receipts[0]?.count, 1);
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
+it.effect("C12 并发同请求只执行一次与在途收据不重放", () =>
+  Effect.gen(function* () {
+    const state = makeDeskFakeState();
+    const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    const sql = yield* SqlClient.SqlClient;
+    const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
+    yield* seedDeskWorkspace(workspaceA, "team", ["m1"]);
+
+    // Two concurrent identical commands: one claims the receipt, the other observes the
+    // winner (replayed receipt or in-progress), and side effects run exactly once.
+    const payload = deskCommandPayload({ requestId: "race-1" });
+    const labels = yield* Effect.all(
+      [
+        client[WS_METHODS.deskCommand](payload).pipe(
+          Effect.match({
+            onFailure: (error) => `error:${(error as { readonly code?: string }).code ?? "?"}`,
+            onSuccess: (receipt) => `ok:${receipt.id}`,
+          }),
+        ),
+        client[WS_METHODS.deskCommand](payload).pipe(
+          Effect.match({
+            onFailure: (error) => `error:${(error as { readonly code?: string }).code ?? "?"}`,
+            onSuccess: (receipt) => `ok:${receipt.id}`,
+          }),
+        ),
+      ],
+      { concurrency: 2 },
+    );
+    const sorted = [...labels].sort();
+    assert.isTrue(sorted.includes("ok:race-1"));
+    assert.isTrue(sorted.every((label) => label === "ok:race-1" || label === "error:pending"));
+    assert.strictEqual(state.sendCalls, 1);
+    const events = yield* sql<{ readonly count: number }>`
+      SELECT COUNT(*) AS count FROM yc_event WHERE workspace = ${workspaceA} AND id NOT LIKE 'receipt:%'`;
+    assert.strictEqual(events[0]?.count, 1);
+
+    // A crash-stranded pending receipt never re-executes side effects: the retry reports
+    // the recoverable in-progress state (recovery: re-issue with a fresh requestId).
+    const stranded = deskCommandPayload({ requestId: "strand-1" });
+    const decoded = yield* decodeDeskActionBody(stranded.action, stranded.body);
+    const canonical = TeamService.stableStringify({ action: stranded.action, body: decoded });
+    yield* sql`INSERT INTO yc_event (workspace, room, id, body)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'receipt:strand-1',
+        ${JSON.stringify({ type: "receipt", canonical })})`;
+    const pending = yield* client[WS_METHODS.deskCommand](stranded).pipe(Effect.flip);
+    assert.strictEqual((pending as { readonly code?: string }).code, "pending");
+    assert.strictEqual(state.sendCalls, 1);
+    const after = yield* sql<{ readonly count: number }>`
+      SELECT COUNT(*) AS count FROM yc_event WHERE workspace = ${workspaceA} AND id NOT LIKE 'receipt:%'`;
+    assert.strictEqual(after[0]?.count, 1);
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
+it.effect("C12 两成员同实例并行启动", () =>
+  Effect.gen(function* () {
+    const state = makeDeskFakeState();
+    const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    const sql = yield* SqlClient.SqlClient;
+    const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
+    yield* seedDeskWorkspace(workspaceA, "team", ["m1", "m2"]);
+    yield* sql`INSERT INTO yc_task (workspace, room, id, revision, body)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'task:p1', 0, ${deskTaskJson("P1", "m1", "queued")})`;
+    yield* sql`INSERT INTO yc_task (workspace, room, id, revision, body)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'task:p2', 0, ${deskTaskJson("P2", "m2", "queued")})`;
+
+    // The policy write re-adjudicates the queue; with 4 machine / 2 per-instance slots the
+    // drain starts both same-instance members in parallel.
+    yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({ requestId: "policy-1", action: "policy", body: { mode: "B" } }),
+    );
+    const rows = yield* sql<{ readonly id: string; readonly body: string }>`
+      SELECT id, body FROM yc_task WHERE workspace = ${workspaceA} AND room = ${DESK_ROOM} AND id LIKE 'task:%'`;
+    const running = rows
+      .filter((row) => (JSON.parse(row.body) as { readonly state: string }).state === "running")
+      .map((row) => row.id)
+      .sort();
+    assert.deepEqual(running, ["task:p1", "task:p2"]);
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
+it.effect("C12 各动作经 RPC 可达且暂停事件可见", () =>
+  Effect.gen(function* () {
+    const state = makeDeskFakeState();
+    const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    const sql = yield* SqlClient.SqlClient;
+    const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
+    yield* seedDeskWorkspace(workspaceA, "team", ["m1"]);
+
+    // draft bumps the workspace revision.
+    const draftReceipt = yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "act-draft",
+        action: "draft",
+        body: { targets: ["m1"], candidates: [DESK_INSTANCE], draft: "plan", discuss: false },
+      }),
+    );
+    assert.strictEqual(draftReceipt.revision, 1);
+
+    // policy applies and re-checks the (empty) queue.
+    yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "act-policy",
+        action: "policy",
+        body: { mode: "C", level: 2 },
+      }),
+    );
+
+    // approve binds an action digest for a task attempt.
+    yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "act-approve",
+        action: "approve",
+        body: {
+          taskId: "t1",
+          attempt: 1,
+          actionDigest: "d1",
+          planVersion: 1,
+          expiresAt: 9999999999999,
+        },
+      }),
+    );
+
+    // stop pauses the whole room; the pause marker projects into the replay.
+    yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({ requestId: "act-stop", action: "stop", body: {} }),
+    );
+    const projected = yield* client[WS_METHODS.deskSubscribe]({
+      projectId: "desk-project",
+      room: DESK_ROOM,
+      after: 0,
+    }).pipe(Stream.take(2), Stream.runCollect);
+    const [approve, pause] = Array.from(projected);
+    assert.strictEqual(approve!.id.startsWith("approve:"), true);
+    assert.strictEqual(approve!.kind, "approve");
+    assert.strictEqual(pause!.id, "pause");
+    assert.strictEqual(pause!.kind, "pause");
+
+    // resume reopens the room and removes the pause marker.
+    yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({ requestId: "act-resume", action: "resume", body: {} }),
+    );
+    const paused = yield* sql<{ readonly count: number }>`
+      SELECT COUNT(*) AS count FROM yc_event WHERE workspace = ${workspaceA} AND id = 'pause'`;
+    assert.strictEqual(paused[0]?.count, 0);
   }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
 );
