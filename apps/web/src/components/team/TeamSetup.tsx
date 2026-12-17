@@ -48,6 +48,14 @@ export type TeamSetupProps = {
    * support them yet, so confirm stays blocked and skip keeps the full draft.
    */
   readonly pendingHasNonTextContent: boolean;
+  /**
+   * The server-side park record's state; confirm and skip stay disabled until the park
+   * post has a definitive receipt, so a choose can never race a late park.
+   */
+  readonly pendingParkState: "parking" | "parked" | "failed" | null;
+  readonly pendingParkError: string | null;
+  /** Re-runs the park post with the same requestId after a failure. */
+  readonly onRetryPark: () => void;
   /** Candidates projected from this machine's local providers; never hard-coded. */
   readonly candidates: ReadonlyArray<DeskCandidate>;
   /** True while the environment config (and therefore the candidate list) is still loading. */
@@ -162,7 +170,15 @@ export default function TeamSetup(props: TeamSetupProps) {
   );
   const draft: DeskRosterDraft = { members, leader };
   const problem = rosterDraftProblem(draft, readyInstances);
-  const canConfirm = problem === null && !props.loading && !busy && !props.pendingHasNonTextContent;
+  const parking = props.pendingParkState === "parking";
+  const parkFailed = props.pendingParkState === "failed";
+  const canConfirm =
+    problem === null &&
+    !props.loading &&
+    !busy &&
+    !props.pendingHasNonTextContent &&
+    !parking &&
+    !parkFailed;
 
   const updateMember = (index: number, patch: Partial<DeskRosterDraftMember>) =>
     setMembers((previous) =>
@@ -213,7 +229,7 @@ export default function TeamSetup(props: TeamSetupProps) {
   };
 
   const skip = async () => {
-    if (busy || props.loading || busyRef.current) return;
+    if (busy || props.loading || busyRef.current || parking || parkFailed) return;
     busyRef.current = true;
     setBusy(true);
     setError(null);
@@ -280,6 +296,27 @@ export default function TeamSetup(props: TeamSetupProps) {
           </div>
         )}
 
+        {parking ? (
+          <p aria-live="polite" className="text-sm text-muted-foreground">
+            <T>Parking your message…</T>
+          </p>
+        ) : null}
+        {parkFailed ? (
+          <div
+            role="alert"
+            className="flex flex-col gap-2 rounded-xl border border-border bg-card px-4 py-3"
+          >
+            <p className="text-sm text-destructive">
+              {props.pendingParkError ?? <T>The message could not be parked.</T>}
+            </p>
+            <div>
+              <Button variant="outline" size="sm" onClick={props.onRetryPark}>
+                <T>Retry parking</T>
+              </Button>
+            </div>
+          </div>
+        ) : null}
+
         {props.pendingHasNonTextContent ? (
           <div
             role="alert"
@@ -339,7 +376,7 @@ export default function TeamSetup(props: TeamSetupProps) {
               </button>
               <button
                 type="button"
-                disabled={props.loading}
+                disabled={props.loading || parking || parkFailed}
                 onClick={() => void skip()}
                 className="flex flex-col items-start gap-1 rounded-xl border border-border bg-card px-4 py-3 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-64"
               >
@@ -646,7 +683,7 @@ export default function TeamSetup(props: TeamSetupProps) {
               <Button
                 variant="outline"
                 onClick={() => void skip()}
-                disabled={busy || props.loading}
+                disabled={busy || props.loading || parking || parkFailed}
               >
                 <T>Skip</T>
               </Button>

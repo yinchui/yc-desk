@@ -408,20 +408,49 @@ const make = Effect.gen(function* () {
     return { mode, level };
   };
 
-  /** The still-parked request (newest first); its body is the recorded DeskPostBody. */
-  const pendingSnapshot = Effect.fn("TeamService.pendingSnapshot")(function* (workspace: string) {
-    const rows = yield* sql<{ readonly id: string; readonly body: string }>`
-      SELECT id, body FROM yc_request
-      WHERE workspace = ${workspace} AND state = 'pending'
-      ORDER BY rowid DESC LIMIT 1`;
-    const row = rows[0];
-    if (row === undefined) return null;
+  /** One request row projected as the snapshot's parked-request shape. */
+  const requestSnapshot = (row: {
+    readonly id: string;
+    readonly body: string;
+    readonly room: string;
+  }) => {
     const value = parseJson(row.body);
     const prompt =
       value !== null && typeof value === "object" && !Array.isArray(value)
         ? (value as Record<string, unknown>).text
         : null;
-    return { id: row.id, prompt: typeof prompt === "string" ? prompt : "" };
+    return { id: row.id, prompt: typeof prompt === "string" ? prompt : "", room: row.room };
+  };
+
+  /** The still-parked request (newest first); its body is the recorded DeskPostBody. */
+  const pendingSnapshot = Effect.fn("TeamService.pendingSnapshot")(function* (workspace: string) {
+    const rows = yield* sql<{ readonly id: string; readonly body: string; readonly room: string }>`
+      SELECT id, body, room FROM yc_request
+      WHERE workspace = ${workspace} AND state = 'pending'
+      ORDER BY rowid DESC LIMIT 1`;
+    const row = rows[0];
+    if (row === undefined) return null;
+    return requestSnapshot(row);
+  });
+
+  /**
+   * The confirmed parked request whose delivery command never ran: choose(confirm) set its
+   * state to team-ready, but the `deliver:<id>` command is absent. A row whose delivery
+   * command already executed is never exposed again, so re-delivery stays exactly once.
+   */
+  const teamReadySnapshot = Effect.fn("TeamService.teamReadySnapshot")(function* (
+    workspace: string,
+  ) {
+    const rows = yield* sql<{ readonly id: string; readonly body: string; readonly room: string }>`
+      SELECT id, body, room FROM yc_request r
+      WHERE r.workspace = ${workspace} AND r.state = 'team-ready'
+        AND NOT EXISTS (
+          SELECT 1 FROM yc_request d
+          WHERE d.workspace = r.workspace AND d.id = 'deliver:' || r.id)
+      ORDER BY r.rowid DESC LIMIT 1`;
+    const row = rows[0];
+    if (row === undefined) return null;
+    return requestSnapshot(row);
   });
 
   const taskSnapshotOf = (task: TeamStore.TaskRecord): DeskTaskSnapshot => ({
@@ -1147,6 +1176,7 @@ const make = Effect.gen(function* () {
           mode: "new" as const,
           roster: null,
           pending: null,
+          readyToDeliver: null,
           paused: false,
           policy: policySnapshotOf(null),
           tasks: [],
@@ -1158,6 +1188,7 @@ const make = Effect.gen(function* () {
       // Only an unconfigured workspace holds genuinely parked requests: posts recorded in
       // team/solo mode were delivered through their own path and are never re-decisioned.
       const pending = record.mode === "new" ? yield* pendingSnapshot(workspace) : null;
+      const readyToDeliver = record.mode === "team" ? yield* teamReadySnapshot(workspace) : null;
       return {
         projectId: input.projectId,
         room: input.room,
@@ -1165,6 +1196,7 @@ const make = Effect.gen(function* () {
         mode: record.mode,
         roster: decodeStoredRoster(record.roster),
         pending,
+        readyToDeliver,
         paused,
         policy: policySnapshotOf(record.policy),
         tasks: tasks.map(taskSnapshotOf),

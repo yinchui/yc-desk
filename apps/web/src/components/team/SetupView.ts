@@ -239,6 +239,12 @@ export type PendingOriginalMessage = {
   readonly hasNonTextContent: boolean;
   /** Stable id so the delivery desk post is idempotent and never delivered twice. */
   readonly requestId: string;
+  /**
+   * The server-side park record's state: confirm/skip stay disabled until the park post
+   * has a definitive receipt ("parked"), so a choose can never race a late park.
+   */
+  readonly parkState: "parking" | "parked" | "failed";
+  readonly parkError: string | null;
 };
 
 export type TeamWorkspaceRecord = {
@@ -248,6 +254,12 @@ export type TeamWorkspaceRecord = {
   readonly roster: Roster | null;
   readonly pending: PendingOriginalMessage | null;
   readonly setupOpen: boolean;
+  /**
+   * The confirmed parked request whose delivery command still needs to run (a crash between
+   * choose(confirm) and delivery, restored from the snapshot's `readyToDeliver`).
+   */
+  readonly deliveryPending: PendingOriginalMessage | null;
+  readonly deliveryError: string | null;
   /** The room's pause marker, from the snapshot and this client's own stop/resume receipts. */
   readonly paused: boolean;
   /** The current authorization scope (default C / level 1); updated only after a receipt. */
@@ -266,11 +278,17 @@ type TeamWorkspaceStore = {
     requestId: string,
     hasNonTextContent: boolean,
   ) => void;
+  /** Settles the park post: confirm/skip unlock only on a definitive receipt. */
+  parkSettled: (workspace: string, ok: boolean, error: string | null) => void;
+  setParkState: (workspace: string, parkState: PendingOriginalMessage["parkState"]) => void;
   openSetup: (workspace: string) => void;
   closeSetup: (workspace: string) => void;
   adoptMode: (workspace: string, mode: TeamWorkspaceMode, revision: number) => void;
   saveRoster: (workspace: string, roster: Roster, revision: number) => void;
   clearPending: (workspace: string) => void;
+  setDeliveryPending: (workspace: string, pending: PendingOriginalMessage) => void;
+  clearDeliveryPending: (workspace: string) => void;
+  setDeliveryError: (workspace: string, error: string | null) => void;
   setPolicy: (workspace: string, policy: DeskPolicySnapshot) => void;
   setPaused: (workspace: string, paused: boolean) => void;
   setTasks: (workspace: string, tasks: ReadonlyArray<DeskTaskSnapshot>) => void;
@@ -302,9 +320,22 @@ export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
                     prompt: snapshot.pending.prompt,
                     requestId: snapshot.pending.id,
                     hasNonTextContent: false,
+                    parkState: "parked",
+                    parkError: null,
                   },
             // A reloaded parked request re-opens the decision; other modes stay closed.
             setupOpen: snapshot.pending !== null,
+            deliveryPending:
+              snapshot.readyToDeliver === null
+                ? null
+                : {
+                    prompt: snapshot.readyToDeliver.prompt,
+                    requestId: snapshot.readyToDeliver.id,
+                    hasNonTextContent: false,
+                    parkState: "parked",
+                    parkError: null,
+                  },
+            deliveryError: null,
             paused: snapshot.paused,
             policy: snapshot.policy,
             tasks: snapshot.tasks,
@@ -320,8 +351,10 @@ export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
           mode: "new",
           revision: 0,
           roster: null,
-          pending: { prompt, requestId, hasNonTextContent },
+          pending: { prompt, requestId, hasNonTextContent, parkState: "parking", parkError: null },
           setupOpen: true,
+          deliveryPending: null,
+          deliveryError: null,
           paused: false,
           policy: DEFAULT_DESK_POLICY,
           tasks: [],
@@ -340,6 +373,8 @@ export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
             roster: current?.roster ?? null,
             pending: current?.pending ?? null,
             setupOpen: true,
+            deliveryPending: current?.deliveryPending ?? null,
+            deliveryError: current?.deliveryError ?? null,
             paused: current?.paused ?? false,
             policy: current?.policy ?? DEFAULT_DESK_POLICY,
             tasks: current?.tasks ?? [],
@@ -367,6 +402,8 @@ export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
             roster: current?.roster ?? null,
             pending: current?.pending ?? null,
             setupOpen: false,
+            deliveryPending: current?.deliveryPending ?? null,
+            deliveryError: current?.deliveryError ?? null,
             paused: current?.paused ?? false,
             policy: current?.policy ?? DEFAULT_DESK_POLICY,
             tasks: current?.tasks ?? [],
@@ -386,6 +423,8 @@ export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
             roster,
             pending: current?.pending ?? null,
             setupOpen: current?.setupOpen ?? false,
+            deliveryPending: current?.deliveryPending ?? null,
+            deliveryError: current?.deliveryError ?? null,
             paused: current?.paused ?? false,
             policy: current?.policy ?? DEFAULT_DESK_POLICY,
             tasks: current?.tasks ?? [],
@@ -400,6 +439,63 @@ export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
       return {
         workspaces: { ...state.workspaces, [workspace]: { ...current, pending: null } },
       };
+    }),
+  parkSettled: (workspace, ok, error) =>
+    set((state) => {
+      const current = state.workspaces[workspace];
+      if (current === undefined || current.pending === null) return state;
+      return {
+        workspaces: {
+          ...state.workspaces,
+          [workspace]: {
+            ...current,
+            pending: {
+              ...current.pending,
+              parkState: ok ? "parked" : "failed",
+              parkError: error,
+            },
+          },
+        },
+      };
+    }),
+  setParkState: (workspace, parkState) =>
+    set((state) => {
+      const current = state.workspaces[workspace];
+      if (current === undefined || current.pending === null) return state;
+      return {
+        workspaces: {
+          ...state.workspaces,
+          [workspace]: {
+            ...current,
+            pending: { ...current.pending, parkState, parkError: null },
+          },
+        },
+      };
+    }),
+  setDeliveryPending: (workspace, deliveryPending) =>
+    set((state) => {
+      const current = state.workspaces[workspace];
+      if (current === undefined) return state;
+      return {
+        workspaces: { ...state.workspaces, [workspace]: { ...current, deliveryPending } },
+      };
+    }),
+  clearDeliveryPending: (workspace) =>
+    set((state) => {
+      const current = state.workspaces[workspace];
+      if (current === undefined) return state;
+      return {
+        workspaces: {
+          ...state.workspaces,
+          [workspace]: { ...current, deliveryPending: null, deliveryError: null },
+        },
+      };
+    }),
+  setDeliveryError: (workspace, deliveryError) =>
+    set((state) => {
+      const current = state.workspaces[workspace];
+      if (current === undefined) return state;
+      return { workspaces: { ...state.workspaces, [workspace]: { ...current, deliveryError } } };
     }),
   setPolicy: (workspace, policy) =>
     set((state) => {
@@ -500,7 +596,12 @@ export function deskSendContextHasNonTextContent(context: {
 /** A desk command run as the team surface sees it: the receipt revision, or the server's error. */
 export type DeskCommandOutcome =
   | { readonly ok: true; readonly revision: number }
-  | { readonly ok: false; readonly message: string };
+  | {
+      readonly ok: false;
+      readonly message: string;
+      /** The DeskError code ("revision"/"pending"/…), null when the failure has no code. */
+      readonly code: string | null;
+    };
 
 /** Test-only: drops every in-memory workspace record between renders. */
 export function __resetTeamWorkspacesForTests(): void {

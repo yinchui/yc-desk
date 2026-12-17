@@ -986,6 +986,7 @@ function deskSetupSnapshot(overrides: Partial<DeskSetupSnapshot> = {}): DeskSetu
     mode: "new",
     roster: null,
     pending: null,
+    readyToDeliver: null,
     paused: false,
     policy: { mode: "C", level: 1 },
     tasks: [],
@@ -1339,7 +1340,10 @@ it("C14 重载后从快照恢复团队与待发消息并重新进入组队引导
   using _desk = answerDeskCommands(deskCommands);
   await using _app = await renderDeskThread(
     "thread-c14-hydrate",
-    deskSetupSnapshot({ mode: "new", pending: { id: "parked-7", prompt: "Reloaded prompt" } }),
+    deskSetupSnapshot({
+      mode: "new",
+      pending: { id: "parked-7", prompt: "Reloaded prompt", room: "main" },
+    }),
   );
 
   // The rehydrated workspace re-opens the setup decision with the parked message intact.
@@ -1596,4 +1600,125 @@ it("C14 切换到单人模式经 choose skip 服务端确认后离开团队界�
   await expect.element(page.getByText("Team conversation").first()).not.toBeInTheDocument();
   // The single-player surface returns.
   await expect.element(page.getByTestId("composer-editor")).toBeVisible();
+});
+
+it("C14 暂存收据前禁止组队决策，暂存失败可重试", async () => {
+  const deskCommands: DeskCommand[] = [];
+  let failFirstPark = true;
+  let releasePark: () => void = () => {};
+  const parkHeld = new Promise<void>((resolve) => {
+    releasePark = resolve;
+  });
+  using _desk = answerRpc(WS_METHODS.deskCommand, (input: DeskCommand) => {
+    deskCommands.push(input);
+    if (input.action === "post" && !input.requestId.startsWith("deliver:")) {
+      if (failFirstPark) {
+        failFirstPark = false;
+        return Effect.fail(new DeskCommandDenied({ message: "park failed" }));
+      }
+      // The retried park stays in flight until released: a deterministic receipt delay.
+      return Effect.promise(() => parkHeld).pipe(Effect.as({ id: input.requestId, revision: 0 }));
+    }
+    return Effect.succeed({ id: input.requestId, revision: 0 });
+  });
+  await using _app = await renderDeskThread("thread-c14-park");
+
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await insertText("park me");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText("YC Desk first-time team setup")).toBeVisible();
+  // The first park failed: no decision may run and the retry entry is visible.
+  await expect.element(page.getByText("park failed")).toBeVisible();
+  await expect.element(page.getByText("Manual setup")).toBeVisible();
+  await page.getByText("Manual setup").click();
+  await page.getByRole("button", { name: "Add member" }).click();
+  await userEvent.type(page.getByLabelText("Name"), "Checker");
+  await userEvent.type(page.getByLabelText("Role"), "reviewer");
+  await userEvent.type(page.getByLabelText("Prompt"), "check units");
+  const confirmButton = page.getByRole("button", { name: "Confirm team" });
+  await expect.element(confirmButton).toBeDisabled();
+  const skipButton = page.getByRole("button", { name: "Skip", exact: true });
+  await expect.element(skipButton).toBeDisabled();
+  expect(deskCommands.some((command) => command.action === "choose")).toBe(false);
+
+  // Retry: the park is in flight (held), so the decision stays locked until its receipt.
+  await page.getByRole("button", { name: "Retry parking" }).click();
+  await expect.element(page.getByText("Parking your message…")).toBeVisible();
+  await expect.element(confirmButton).toBeDisabled();
+  expect(deskCommands.some((command) => command.action === "choose")).toBe(false);
+
+  // The receipt settles: the decision unlocks and confirm proceeds.
+  releasePark();
+  await expect.element(page.getByText("Parking your message…")).not.toBeInTheDocument();
+  await expect.element(confirmButton).not.toBeDisabled();
+  await userEvent.click(confirmButton);
+  await vi.waitFor(() =>
+    expect(deskCommands).toContainEqual(
+      expect.objectContaining({
+        action: "choose",
+        body: expect.objectContaining({ choice: "confirm" }),
+      }),
+    ),
+  );
+});
+
+it("C14 重载后自动投递未完成的团队待发且只投递一次", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  await using _app = await renderDeskThread(
+    "thread-c14-recover",
+    deskTeamSetupSnapshot({
+      readyToDeliver: { id: "parked-7", prompt: "Auto deliver", room: "main" },
+    }),
+  );
+
+  await expect.element(page.getByText("Team conversation").first()).toBeVisible();
+  // The rehydrated team workspace re-delivers with the derived idempotent requestId.
+  await vi.waitFor(() =>
+    expect(deskCommands).toContainEqual(
+      expect.objectContaining({
+        action: "post",
+        requestId: "deliver:parked-7",
+        body: expect.objectContaining({ text: "Auto deliver", to: [], auto: true }),
+      }),
+    ),
+  );
+  expect(deskCommands.filter((command) => command.requestId === "deliver:parked-7")).toHaveLength(
+    1,
+  );
+});
+
+it("C14 订阅失败且无事件时显示离线重连提示", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  using _events = answerRpc(WS_METHODS.deskSubscribe, () =>
+    Stream.fail(new DeskCommandDenied({ message: "offline" })),
+  );
+  await using _app = await renderDeskThread("thread-c14-offline", deskTeamSetupSnapshot());
+
+  await expect.element(page.getByText("Team conversation").first()).toBeVisible();
+  await expect.element(page.getByText("Reconnecting to the team…")).toBeVisible();
+});
+
+it("C14 成员工具日志默认隐藏且可切换显示", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  using _events = answerRpc(WS_METHODS.deskSubscribe, () =>
+    Stream.fromIterable([
+      deskEvent({
+        id: "tool:m1",
+        seq: 1,
+        kind: "tool-log",
+        body: { type: "tool-log", member: "m1", text: "secret command" },
+      }),
+      deskPostEvent("post:e1", "hello", 2),
+    ]),
+  );
+  await using _app = await renderDeskThread("thread-c14-tools", deskTeamSetupSnapshot());
+
+  await expect.element(page.getByText("hello")).toBeVisible();
+  await expect.element(page.getByText("secret command")).not.toBeInTheDocument();
+  await page.getByRole("button", { name: "Show member tool logs" }).click();
+  await expect.element(page.getByText("secret command")).toBeVisible();
 });

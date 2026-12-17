@@ -7596,6 +7596,8 @@ it.effect("C14 deskSetup 快照还原工作区：模式、名单、待发、策�
     assert.strictEqual(snapshot.roster?.members.length, 2);
     assert.strictEqual(snapshot.pending?.id, "parked-1");
     assert.strictEqual(snapshot.pending?.prompt, "Parked prompt");
+    assert.strictEqual(snapshot.pending?.room, DESK_ROOM);
+    assert.strictEqual(snapshot.readyToDeliver, null);
     assert.strictEqual(snapshot.paused, true);
     assert.deepEqual(snapshot.policy, { mode: "B", level: 2 });
     assert.strictEqual(snapshot.tasks.length, 1);
@@ -7640,6 +7642,7 @@ it.effect("C14 未配置工作区返回 new 默认快照，远程会话被拒绝
     assert.strictEqual(snapshot.revision, 0);
     assert.strictEqual(snapshot.roster, null);
     assert.strictEqual(snapshot.pending, null);
+    assert.strictEqual(snapshot.readyToDeliver, null);
     assert.strictEqual(snapshot.paused, false);
     assert.deepEqual(snapshot.policy, { mode: "C", level: 1 });
     assert.deepEqual(snapshot.tasks, []);
@@ -7712,6 +7715,59 @@ it.effect("C14 切换到单人模式由服务端持久化并反映在快照中",
       room: DESK_ROOM,
     });
     assert.strictEqual(snapshot.mode, "solo");
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
+it.effect("C14 choose(confirm) 后未投递的待发经快照恢复且仅投递一次", () =>
+  Effect.gen(function* () {
+    const state = makeDeskFakeState();
+    const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    // Park the request while the workspace is unconfigured.
+    const park = deskCommandPayload({
+      requestId: "parked-crash-1",
+      body: { text: "Crash window?", to: [], auto: true },
+    });
+    yield* client[WS_METHODS.deskCommand](park);
+    // Confirm the team: the parked row is consumed to team-ready.
+    yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "confirm-crash-1",
+        action: "choose",
+        body: { choice: "confirm", roster: deskRoster(["m1"]) },
+      }),
+    );
+    // Crash before the delivery command: the snapshot must expose the undelivered request.
+    const snapshot = yield* client[WS_METHODS.deskSetup]({
+      projectId: "desk-project",
+      room: DESK_ROOM,
+    });
+    assert.strictEqual(snapshot.mode, "team");
+    assert.strictEqual(snapshot.readyToDeliver?.id, "parked-crash-1");
+    assert.strictEqual(snapshot.readyToDeliver?.prompt, "Crash window?");
+    assert.strictEqual(snapshot.readyToDeliver?.room, DESK_ROOM);
+    assert.strictEqual(snapshot.pending, null);
+    assert.strictEqual(state.sendCalls, 0);
+
+    // The hydration delivery uses the derived idempotent requestId.
+    const deliver = deskCommandPayload({
+      requestId: "deliver:parked-crash-1",
+      body: { text: "Crash window?", to: [], auto: true },
+    });
+    const receipt = yield* client[WS_METHODS.deskCommand](deliver);
+    assert.strictEqual(receipt.revision, 2);
+    assert.strictEqual(state.sendCalls, 1);
+
+    // A replay of the same derived requestId returns the stored receipt without re-delivering.
+    const replay = yield* client[WS_METHODS.deskCommand](deliver);
+    assert.deepEqual(replay, receipt);
+    assert.strictEqual(state.sendCalls, 1);
+
+    // Once the delivery command ran, the snapshot never exposes the row again.
+    const after = yield* client[WS_METHODS.deskSetup]({
+      projectId: "desk-project",
+      room: DESK_ROOM,
+    });
+    assert.strictEqual(after.readyToDeliver, null);
   }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
 );
 

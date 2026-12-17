@@ -103,10 +103,14 @@ export const DeskPolicySnapshot = Schema.Struct({
 });
 export type DeskPolicySnapshot = typeof DeskPolicySnapshot.Type;
 
-/** One parked request preserved across restarts; the id is the idempotent requestId. */
+/**
+ * One parked request preserved across restarts; the id is the idempotent requestId and the
+ * room is where the delivery command must address it.
+ */
 export const DeskPendingSnapshot = Schema.Struct({
   id: Schema.String,
   prompt: Schema.String,
+  room: Schema.String,
 });
 export type DeskPendingSnapshot = typeof DeskPendingSnapshot.Type;
 
@@ -128,6 +132,12 @@ export const DeskSetupSnapshot = Schema.Struct({
   mode: Schema.Literals(["new", "solo", "team"]),
   roster: Schema.NullOr(DeskRoster),
   pending: Schema.NullOr(DeskPendingSnapshot),
+  /**
+   * In team mode: the confirmed parked request whose delivery command never ran (a crash
+   * between choose(confirm) and delivery). The client re-delivers it with the idempotent
+   * derived requestId; rows whose `deliver:<id>` command already executed are excluded.
+   */
+  readyToDeliver: Schema.NullOr(DeskPendingSnapshot),
   paused: Schema.Boolean,
   policy: DeskPolicySnapshot,
   tasks: Schema.Array(DeskTaskSnapshot),

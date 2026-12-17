@@ -32,6 +32,7 @@ import {
   type DeskCandidate,
   type DeskCandidateAvailability,
   type DeskCommandOutcome,
+  type PendingOriginalMessage,
 } from "./SetupView";
 import TeamConversation from "./TeamConversation";
 
@@ -50,6 +51,11 @@ export type TeamShellProps = {
   /** The current authorization scope; changes apply only after a successful receipt. */
   readonly policy: DeskPolicySnapshot;
   readonly paused: boolean;
+  /** The confirmed parked request still awaiting its (idempotent) delivery command. */
+  readonly deliveryPending: PendingOriginalMessage | null;
+  readonly deliveryError: string | null;
+  /** Forces one more delivery attempt after a failure. */
+  readonly onRetryDelivery: () => void;
   /**
    * Runs one desk command for this workspace room with an explicit idempotent requestId.
    * Every control (post, policy, stop, resume, choose) goes through this one runner.
@@ -147,6 +153,11 @@ export default function TeamShell(props: TeamShellProps) {
       setDraft("");
       setTags([]);
     } else {
+      if (outcome.code === "pending") {
+        // A crashed earlier attempt strands the receipt; a fresh requestId unblocks the retry
+        // instead of wedging on the same id forever.
+        draftRequestIdRef.current = newDeskRequestId();
+      }
       setError(outcome.message);
     }
   };
@@ -374,159 +385,180 @@ export default function TeamShell(props: TeamShellProps) {
         </div>
 
         <div className="flex justify-center border-t border-border px-4 py-3">
-          <form
-            className="flex w-full max-w-[900px] flex-col gap-2 rounded-2xl border border-border bg-card p-3 shadow-md"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void submit();
-            }}
-          >
-            {tags.length === 0 ? null : (
-              <ul aria-label={gt`Recipients`} className="flex flex-wrap items-center gap-1.5">
-                {tags.map((memberId) => {
-                  const member = props.roster.members.find((entry) => entry.id === memberId);
-                  const name = member?.name ?? memberId;
-                  return (
-                    <li
-                      key={memberId}
-                      data-member-tag={memberId}
-                      className="flex items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 text-xs text-foreground"
-                    >
-                      <AtSignIcon className="size-3" aria-hidden="true" />
-                      <span>{name}</span>
-                      <button
-                        type="button"
-                        aria-label={gt`Remove ${name}`}
-                        className="rounded-full hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                        onClick={() => removeTag(memberId)}
-                      >
-                        <XIcon className="size-3" aria-hidden="true" />
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-            <div className="relative">
-              <Textarea
-                aria-label={gt`Message the team`}
-                value={draftText}
-                disabled={sending}
-                onChange={(event) => setDraft(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.shiftKey) {
-                    event.preventDefault();
-                    void submit();
-                  }
-                }}
-              />
-              {pickerOpen ? (
-                <div
-                  role="group"
-                  aria-label={gt`Mention members`}
-                  className="absolute inset-x-0 bottom-full z-10 mb-1 flex max-h-56 flex-col gap-1 overflow-y-auto rounded-xl border border-border bg-card p-2 shadow-lg"
-                >
-                  {props.roster.members.map((member) => (
-                    <button
-                      key={member.id}
-                      type="button"
-                      aria-label={gt`Mention ${member.name}`}
-                      disabled={tags.includes(member.id)}
-                      onClick={() => addTag(member.id)}
-                      className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-sm text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-60"
-                    >
-                      <span>{member.name}</span>
-                      <span className="text-xs text-muted-foreground">{member.role}</span>
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  aria-label={gt`Mention members`}
-                  aria-expanded={pickerOpen}
-                  onClick={() => setPickerOpen((current) => !current)}
-                >
-                  <AtSignIcon className="size-3.5" aria-hidden="true" />
-                  <T>Mention</T>
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  aria-pressed={autoRoute}
-                  aria-label={autoRoute ? gt`Smart routing on` : gt`Manual routing`}
-                  onClick={() => setAutoRoute((current) => !current)}
-                >
-                  <BotIcon className="size-3.5" aria-hidden="true" />
-                  {autoRoute ? <T>Smart routing</T> : <T>Manual routing</T>}
-                </Button>
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  aria-label={
-                    props.policy.mode === "B" ? gt`Switch to mode C` : gt`Switch to mode B`
-                  }
-                  onClick={() => void switchPolicy()}
-                >
-                  {props.policy.mode === "B" ? (
-                    <T>Mode B · full autonomy</T>
+          <div className="flex w-full max-w-[900px] flex-col gap-2">
+            {props.deliveryPending === null ? null : (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2"
+              >
+                <p className="text-sm text-muted-foreground">
+                  {props.deliveryError === null ? (
+                    <T>Delivering your first message…</T>
                   ) : (
-                    <T>Mode C · level</T>
+                    props.deliveryError
                   )}
-                  {props.policy.mode === "C" ? ` ${props.policy.level}` : null}
-                </Button>
-                {props.paused ? (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    aria-label={gt`Resume team`}
-                    onClick={() => void resumeTeam()}
-                  >
-                    <PlayIcon className="size-3.5" aria-hidden="true" />
-                    <T>Resume team</T>
-                  </Button>
-                ) : (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    aria-label={gt`Pause team`}
-                    onClick={() => void pauseTeam()}
-                  >
-                    <PauseIcon className="size-3.5" aria-hidden="true" />
-                    <T>Pause team</T>
+                </p>
+                {props.deliveryError === null ? null : (
+                  <Button variant="outline" size="sm" onClick={props.onRetryDelivery}>
+                    <T>Retry delivery</T>
                   </Button>
                 )}
               </div>
-              <div className="flex items-center gap-2">
-                <p className="text-xs text-muted-foreground">
-                  {!autoRoute && tags.length === 0 ? (
-                    <T>Select a member or enable smart routing.</T>
-                  ) : autoRoute ? (
-                    <T>Smart routing picks the members.</T>
-                  ) : (
-                    <T>Sends to the selected members.</T>
-                  )}
-                </p>
-                <Button type="submit" disabled={sending || !canSend}>
-                  <T>Send</T>
-                </Button>
-              </div>
-            </div>
-            {error === null ? null : (
-              <p role="alert" className="text-sm text-destructive">
-                {error}
-              </p>
             )}
-          </form>
+            <form
+              className="flex flex-col gap-2 rounded-2xl border border-border bg-card p-3 shadow-md"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void submit();
+              }}
+            >
+              {tags.length === 0 ? null : (
+                <ul aria-label={gt`Recipients`} className="flex flex-wrap items-center gap-1.5">
+                  {tags.map((memberId) => {
+                    const member = props.roster.members.find((entry) => entry.id === memberId);
+                    const name = member?.name ?? memberId;
+                    return (
+                      <li
+                        key={memberId}
+                        data-member-tag={memberId}
+                        className="flex items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 text-xs text-foreground"
+                      >
+                        <AtSignIcon className="size-3" aria-hidden="true" />
+                        <span>{name}</span>
+                        <button
+                          type="button"
+                          aria-label={gt`Remove ${name}`}
+                          className="rounded-full hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                          onClick={() => removeTag(memberId)}
+                        >
+                          <XIcon className="size-3" aria-hidden="true" />
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+              <div className="relative">
+                <Textarea
+                  aria-label={gt`Message the team`}
+                  value={draftText}
+                  disabled={sending}
+                  onChange={(event) => setDraft(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.shiftKey) {
+                      event.preventDefault();
+                      void submit();
+                    }
+                  }}
+                />
+                {pickerOpen ? (
+                  <div
+                    role="group"
+                    aria-label={gt`Mention members`}
+                    className="absolute inset-x-0 bottom-full z-10 mb-1 flex max-h-56 flex-col gap-1 overflow-y-auto rounded-xl border border-border bg-card p-2 shadow-lg"
+                  >
+                    {props.roster.members.map((member) => (
+                      <button
+                        key={member.id}
+                        type="button"
+                        aria-label={gt`Mention ${member.name}`}
+                        disabled={tags.includes(member.id)}
+                        onClick={() => addTag(member.id)}
+                        className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-sm text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-60"
+                      >
+                        <span>{member.name}</span>
+                        <span className="text-xs text-muted-foreground">{member.role}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    aria-label={gt`Mention members`}
+                    aria-expanded={pickerOpen}
+                    onClick={() => setPickerOpen((current) => !current)}
+                  >
+                    <AtSignIcon className="size-3.5" aria-hidden="true" />
+                    <T>Mention</T>
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    aria-pressed={autoRoute}
+                    aria-label={autoRoute ? gt`Smart routing on` : gt`Manual routing`}
+                    onClick={() => setAutoRoute((current) => !current)}
+                  >
+                    <BotIcon className="size-3.5" aria-hidden="true" />
+                    {autoRoute ? <T>Smart routing</T> : <T>Manual routing</T>}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    aria-label={
+                      props.policy.mode === "B" ? gt`Switch to mode C` : gt`Switch to mode B`
+                    }
+                    onClick={() => void switchPolicy()}
+                  >
+                    {props.policy.mode === "B" ? (
+                      <T>Mode B · full autonomy</T>
+                    ) : (
+                      <T>Mode C · level</T>
+                    )}
+                    {props.policy.mode === "C" ? ` ${props.policy.level}` : null}
+                  </Button>
+                  {props.paused ? (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      aria-label={gt`Resume team`}
+                      onClick={() => void resumeTeam()}
+                    >
+                      <PlayIcon className="size-3.5" aria-hidden="true" />
+                      <T>Resume team</T>
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      aria-label={gt`Pause team`}
+                      onClick={() => void pauseTeam()}
+                    >
+                      <PauseIcon className="size-3.5" aria-hidden="true" />
+                      <T>Pause team</T>
+                    </Button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <p className="text-xs text-muted-foreground">
+                    {!autoRoute && tags.length === 0 ? (
+                      <T>Select a member or enable smart routing.</T>
+                    ) : autoRoute ? (
+                      <T>Smart routing picks the members.</T>
+                    ) : (
+                      <T>Sends to the selected members.</T>
+                    )}
+                  </p>
+                  <Button type="submit" disabled={sending || !canSend}>
+                    <T>Send</T>
+                  </Button>
+                </div>
+              </div>
+              {error === null ? null : (
+                <p role="alert" className="text-sm text-destructive">
+                  {error}
+                </p>
+              )}
+            </form>
+          </div>
         </div>
       </main>
     </div>
