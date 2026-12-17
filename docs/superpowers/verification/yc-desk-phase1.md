@@ -27,7 +27,7 @@ RED→GREEN 证据：`vp.cmd test run apps/server/src/team/TeamFlow.test.ts -t "
 ## 3. 已知基线失败（不计为通过，独立记录）
 
 1. **Windows 符号链接 EPERM（getWorktreeThreadIds）**：ws.test.ts 1 例，`EPERM: operation not permitted, symlink … feature -> feature-alias`。设计文档 §8 已声明“首次导入的全量变更检查未全绿，Windows 创建符号链接曾返回 EPERM”；C12–C15 各任务均以此作为基线，本任务延续同一口径，不将失败算通过。
-2. **`vp.cmd run check:changed ae52dcc9` → exit 1**，四项失败均为 A1–C15 既有基线，C16 变更文件全部单独检查通过：
+2. **`vp.cmd run check:changed ae52dcc9` → exit 1**（C16 提交时；其中 format/check/knip 三项已在终审前清理，见 §12），四项失败均为 A1–C15 既有基线，C16 变更文件全部单独检查通过：
    - `vp format` FAIL：gt 生成的 11 个 i18n 目录与 prettier 输出不一致（对基线提交中的 en.json 单独运行 `vp fmt --check` 亦失败，证明该差异在 C16 之前已存在；C16 只新增 2 个键并翻译 zh，未引入新格式问题）。
    - `vp check` FAIL：`apps/server/src/observability/RpcInstrumentation.ts` 2 个 WS_METHODS 映射类型错误（C12 引入；C16 未触碰该文件）。
    - `vp knip` FAIL：14 个 unused exports（teamRelayFailure、conflictsAny、defaultRuntime、isolationProvisionerUnavailable、bindSession、TASK_PREFIX、sendQueued、isOriginalT3BaseDir 等，均为 A1–C12 各任务遗留；C16 新增文件不在其中）。
@@ -68,15 +68,15 @@ RED→GREEN 证据：`vp.cmd test run apps/server/src/team/TeamFlow.test.ts -t "
 
 ## 9. 证据映射表
 
-| 设计节          | 任务                | 证据                                                                                                                                                         |
-| --------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| §1 产品边界     | A1、C16             | DesktopEnvironment 7/7 + DesktopEarlyElectronStartup 6/6；TeamFlow 双栈重启对账；单人回归 50/50；原版目录零写入                                              |
-| §2 工作区       | A2–A4、C13          | ChatView.browser C13 四例（首条暂存、取消不投递、确认仅一次、跳过后单人投递）                                                                                |
-| §3 执行边界     | B8、C12             | ws.test C12/C16（无活动父运行投递、两项目事件隔离且各一次、双成员并行投递事件各一次）                                                                        |
-| §4 并行与交接   | B5、B8–B11、C14–C16 | TeamFlow：两成员区间相交（探针）、一次交接+回放幂等+接力封顶、依赖验收门控、汇总唯一；ws.test C16 双投递事件                                                 |
-| §5 权限与故障   | B6、B7、B11         | TeamFlow：C/L1 写任务待批→快照批准后运行、同文件租约排队、隔离供给元数据、stop→stopping、重启只重放 neverSent、ACP 两类错误零新建线程、重复收据不重发        |
-| §6 记忆与工具   | A3、B6、B10         | TeamFlow handoff 深度封顶与用户回合 reset；policy B/C 切换流                                                                                                 |
-| §7–8 界面与验收 | C13–C16             | ChatView.browser 50/50；TeamShell 边界回归（setup 不落入 solo、solo 无团队外框、窄屏抽屉可关闭+焦点返回）；视觉基准未检视（§8 如实记录）；真实与模拟分开声明 |
+| 设计节          | 任务                | 证据                                                                                                                                                                                                              |
+| --------------- | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| §1 产品边界     | A1、C16             | DesktopEnvironment 7/7 + DesktopEarlyElectronStartup 6/6；TeamFlow 双栈重启对账；单人回归 50/50；原版目录零写入                                                                                                   |
+| §2 工作区       | A2–A4、C13          | ChatView.browser C13 四例（首条暂存、取消不投递、确认仅一次、跳过后单人投递）                                                                                                                                     |
+| §3 执行边界     | B8、C12             | ws.test C12/C16（无活动父运行投递、两项目事件隔离且各一次、双成员并行投递事件各一次）                                                                                                                             |
+| §4 并行与交接   | B5、B8–B11、C14–C16 | TeamFlow：两成员区间相交（探针）、一次交接+回放幂等+接力封顶、依赖验收门控、汇总唯一；ws.test C16 双投递事件                                                                                                      |
+| §5 权限与故障   | B6、B7、B11         | TeamFlow：C/L1 写任务待批→快照批准后运行、同文件租约排队、隔离供给元数据、stop→stopping、重启只重放 neverSent、ACP 两类错误零替代线程（中断用例保留原线程 createCalls=1，恢复用例 createCalls=0）、重复收据不重发 |
+| §6 记忆与工具   | A3、B6、B10         | TeamFlow handoff 深度封顶与用户回合 reset；policy B/C 切换流                                                                                                                                                      |
+| §7–8 界面与验收 | C13–C16             | ChatView.browser 50/50；TeamShell 边界回归（setup 不落入 solo、solo 无团队外框、窄屏抽屉可关闭+焦点返回）；视觉基准未检视（§8 如实记录）；真实与模拟分开声明                                                      |
 
 ## 10. 结束检查命令与退出码
 
@@ -95,3 +95,10 @@ RED→GREEN 证据：`vp.cmd test run apps/server/src/team/TeamFlow.test.ts -t "
 - 修改：`apps/server/src/ws.test.ts`（C16 双成员并行投递事件测试）；`apps/web/src/components/team/TeamShell.tsx`（改为展示层 `ShellProps`/`TeamShell`）；`apps/web/src/components/ChatView.tsx`（改用 TeamWorkspace，deskSurface 收缩为单容器）；`apps/web/src/components/ChatView.browser.test.tsx`（setup 回归 + solo + 窄屏抽屉 3 例）；`apps/web/src/index.css`（desk-shell/desk-panel 两个主题色，满足 shadcn 无任意值规则）；`apps/web/src/i18n/translations/*.json`（11 个目录经 gt generate 重排，新增 2 键，zh 翻译）。
 
 超出简报文件清单的额外改动（如实报告）：`apps/web/src/index.css`（主题色 token）、`apps/web/src/components/team/TeamWorkspace.tsx`（简报允许的连接容器重命名）、`apps/web/src/i18n/translations/*.json`（新增 UI 文案所必需的目录更新）。
+
+## 12. 终审前静态清理与复跑
+
+- 提交：`504d7aff`（YC Desk 终审前静态清理与审批上限加固）、`098948f0`（YC Desk 清理未使用死代码并格式化计划文档）。
+- 修复：`RpcInstrumentation.ts` 补齐 `desk.command`/`desk.setup`/`desk.subscribe` 的 RPC_AGGREGATES 映射（消除 C12 遗留的 2 个类型错误）；`TeamService` 审批拒绝客户端提交超过服务端实时投影窗口的 `expiresAt`；删除 knip 报出的本分支未使用函数/导出与默认层；按仓库 prettier 格式化 11 个 web i18n 目录与计划文档。
+- 复跑 `vp.cmd run check:changed ae52dcc9`（HEAD `098948f0`，实现树）→ exit 1：`format`、`check`、`knip`、`graphql`、`i18n`、`astro check`、`react compiler` 全部 pass；仅 `test (60 files)` 失败：807 passed / 9 failed，分布 5 个文件均为 Windows 环境/既有基线（DesktopBackendConfiguration WSL 探测 1、DesktopHomeOwner EBUSY 临时目录清理 2、DesktopClerk bridge 事件循环 3、DesktopCliCommand symlink EPERM 2、ws getWorktreeThreadIds symlink EPERM 1），不计为通过。
+- 关键套件复验：TeamFlow 13/13、ws.test C12 19/19 与 C15 3/3（含审批测试）、ChatView.browser 50/50；单人路径未改动。
