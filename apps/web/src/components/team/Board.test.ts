@@ -6,10 +6,12 @@ import {
   applyReviewReceipt,
   applyStopReceipt,
   canAssignToMember,
+  canApproveTask,
   canReassignTask,
   canRetryTask,
   canReviewTask,
   canStopTask,
+  isDeskRefreshCode,
   column,
   mergeTaskSnapshots,
   sortTasksForBoard,
@@ -218,6 +220,37 @@ test("C15 改派目标只能是同房间名单内的其他可用成员", () => {
       "m2",
     ),
   ).toBe(false);
+});
+
+test("C15 审批只对快照标出的待批任务可用", () => {
+  const approval = { actionDigest: "t1:1", planVersion: 1, expiresAt: 600_000 };
+  const queued = deskTask({ id: "t1", state: "queued" });
+  expect(canApproveTask({ ...queued, approval }, false)).toBe(true);
+  // No snapshot approval, a stale null, a wrong state or a paused room: no approve entry.
+  expect(canApproveTask(queued, false)).toBe(false);
+  expect(canApproveTask({ ...queued, approval: null }, false)).toBe(false);
+  expect(canApproveTask({ ...deskTask({ id: "t2", state: "review" }), approval }, false)).toBe(
+    false,
+  );
+  expect(canApproveTask({ ...queued, approval }, true)).toBe(false);
+});
+
+test("C15 刷新码：任务视图过期的失败都要重读快照", () => {
+  for (const code of [
+    "revision",
+    "conflict",
+    "stale",
+    "state",
+    "stopping",
+    "member",
+    "immutable",
+    "policy",
+  ]) {
+    expect(isDeskRefreshCode(code)).toBe(true);
+  }
+  expect(isDeskRefreshCode("internal")).toBe(false);
+  expect(isDeskRefreshCode("pending")).toBe(false);
+  expect(isDeskRefreshCode(null)).toBe(false);
 });
 
 test("C15 收据后投影：改派、停止、验收与退回都推进 revision 且绑定同一任务与尝试", () => {

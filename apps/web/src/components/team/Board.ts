@@ -84,6 +84,14 @@ export function canReviewTask(task: Pick<DeskTaskSnapshot, "state">, paused: boo
   return !paused && task.state === "review";
 }
 
+/** Approve is offered only for a queued/blocked task the snapshot marks as awaiting approval. */
+export function canApproveTask(
+  task: Pick<DeskTaskSnapshot, "state" | "approval">,
+  paused: boolean,
+): boolean {
+  return !paused && (task.state === "queued" || task.state === "blocked") && task.approval != null;
+}
+
 /** A reassign target must be a different, confirmed roster member whose agent is ready. */
 export function canAssignToMember(
   task: Pick<DeskTaskSnapshot, "member">,
@@ -96,6 +104,25 @@ export function canAssignToMember(
   if (member === undefined) return false;
   const candidate = candidates.find((entry) => entry.instanceId === member.instance);
   return candidate?.availability === "ready";
+}
+
+/**
+ * DeskError codes that mean the client's task view is out of date: re-read the setup
+ * snapshot instead of guessing (never bump a revision after one of these failures).
+ */
+export const DESK_REFRESH_CODES: ReadonlySet<string> = new Set([
+  "revision",
+  "conflict",
+  "stale",
+  "state",
+  "stopping",
+  "member",
+  "immutable",
+  "policy",
+]);
+
+export function isDeskRefreshCode(code: string | null): boolean {
+  return code !== null && DESK_REFRESH_CODES.has(code);
 }
 
 // ── Receipt projections (applied only after a successful receipt) ───────────────────────

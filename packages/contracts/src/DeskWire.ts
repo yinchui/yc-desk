@@ -81,6 +81,19 @@ export const DeskTaskState = Schema.Literals([
 ]);
 export type DeskTaskState = typeof DeskTaskState.Type;
 
+/**
+ * One pending approval the server computed for a queued/blocked task whose next claim
+ * evaluates to "ask" under the current policy. The client approves with exactly these
+ * fields; it never fabricates a digest, plan version or expiry.
+ */
+export const DeskTaskApproval = Schema.Struct({
+  actionDigest: Schema.String,
+  planVersion: Schema.Int,
+  /** Server-derived expiry (now + approval TTL); approving after expiry is rejected. */
+  expiresAt: Schema.Number,
+});
+export type DeskTaskApproval = typeof DeskTaskApproval.Type;
+
 export const DeskTaskSnapshot = Schema.Struct({
   id: Schema.String,
   title: Schema.String,
@@ -93,6 +106,8 @@ export const DeskTaskSnapshot = Schema.Struct({
   revision: Schema.Int,
   artifact: Schema.NullOr(Schema.String),
   error: Schema.NullOr(Schema.String),
+  /** Present only when the task genuinely awaits approval (absent/null otherwise). */
+  approval: Schema.optional(Schema.NullOr(DeskTaskApproval)),
 });
 export type DeskTaskSnapshot = typeof DeskTaskSnapshot.Type;
 

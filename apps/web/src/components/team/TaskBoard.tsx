@@ -26,10 +26,12 @@ import {
   applyStopReceipt,
   BOARD_COLUMNS,
   canAssignToMember,
+  canApproveTask,
   canReassignTask,
   canRetryTask,
   canReviewTask,
   canStopTask,
+  isDeskRefreshCode,
   sortTasksForBoard,
   taskColumn,
   type BoardColumn,
@@ -52,7 +54,7 @@ export type TaskBoardProps = {
   /** Applies one projected task after a successful receipt (higher revision only). */
   readonly onTaskUpdated: (task: DeskTaskSnapshot) => void;
   /** A version conflict: re-read the desk.setup snapshot while keeping the selection. */
-  readonly onConflict: (taskId: string) => void;
+  readonly onConflict: (taskId: string | null) => void;
   /** Mirrors the room pause marker after a successful pause/resume receipt. */
   readonly onPausedChanged: (paused: boolean) => void;
 };
@@ -142,14 +144,9 @@ export default function TaskBoard(props: TaskBoardProps) {
     busyRef.current = false;
     setBusyAction(null);
     if (!outcome.ok) {
-      // A version conflict re-reads the snapshot: the board keeps the selection, the
+      // Any out-of-date failure re-reads the snapshot: the board keeps the selection, the
       // fresh task rows re-derive the legal actions, and the user retries on new data.
-      if (
-        taskId !== null &&
-        (outcome.code === "revision" || outcome.code === "conflict" || outcome.code === "stale")
-      ) {
-        props.onConflict(taskId);
-      }
+      if (isDeskRefreshCode(outcome.code)) props.onConflict(taskId);
       setError(outcome.message);
       return null;
     }
@@ -164,7 +161,11 @@ export default function TaskBoard(props: TaskBoardProps) {
       files: task.files.map((claim) => ({ path: claim.path, write: claim.write })),
       reviewer: task.reviewer,
     });
-    if (outcome !== null) props.onTaskUpdated(applyAssignReceipt(task, memberId));
+    if (outcome !== null) {
+      props.onTaskUpdated(applyAssignReceipt(task, memberId));
+      // The server re-evaluates the queue; the refresh shows the claim/start truth.
+      props.onConflict(task.id);
+    }
   };
 
   const stopTask = async (task: DeskTaskSnapshot) => {
@@ -172,7 +173,24 @@ export default function TaskBoard(props: TaskBoardProps) {
       taskId: task.id,
       attempt: task.attempt,
     });
-    if (outcome !== null) props.onTaskUpdated(applyStopReceipt(task));
+    if (outcome !== null) {
+      props.onTaskUpdated(applyStopReceipt(task));
+      props.onConflict(task.id);
+    }
+  };
+
+  const approveTask = async (task: DeskTaskSnapshot) => {
+    const approval = task.approval ?? null;
+    if (approval === null) return;
+    const outcome = await runAction(`approve:${task.id}`, task.id, "approve", {
+      taskId: task.id,
+      attempt: task.attempt,
+      actionDigest: approval.actionDigest,
+      planVersion: approval.planVersion,
+      expiresAt: approval.expiresAt,
+    });
+    // The receipt only records the approval; the snapshot refresh shows the task run.
+    if (outcome !== null) props.onConflict(task.id);
   };
 
   const reviewTask = async (task: DeskTaskSnapshot, accepted: boolean) => {
@@ -183,17 +201,26 @@ export default function TaskBoard(props: TaskBoardProps) {
       accepted,
       opinion: reviewOpinion,
     });
-    if (outcome !== null) props.onTaskUpdated(applyReviewReceipt(task, accepted, reviewOpinion));
+    if (outcome !== null) {
+      props.onTaskUpdated(applyReviewReceipt(task, accepted, reviewOpinion));
+      props.onConflict(task.id);
+    }
   };
 
   const pauseTeam = async () => {
     const outcome = await runAction("pause", null, "stop", {});
-    if (outcome !== null) props.onPausedChanged(true);
+    if (outcome !== null) {
+      props.onPausedChanged(true);
+      props.onConflict(null);
+    }
   };
 
   const resumeTeam = async () => {
     const outcome = await runAction("resume", null, "resume", {});
-    if (outcome !== null) props.onPausedChanged(false);
+    if (outcome !== null) {
+      props.onPausedChanged(false);
+      props.onConflict(null);
+    }
   };
 
   const tasksOf = (columnName: BoardColumn) =>
@@ -217,7 +244,10 @@ export default function TaskBoard(props: TaskBoardProps) {
             {props.policy.mode === "B" ? <T>Mode B · full autonomy</T> : <T>Mode C · level</T>}
             {props.policy.mode === "C" ? ` ${props.policy.level}` : null}
           </span>
-          {props.policy.mode === "C" && props.policy.level === 1 ? (
+          {props.policy.mode === "C" &&
+          props.roster.members.some(
+            (member) => Math.min(member.level, props.policy.level) === 1,
+          ) ? (
             <span>
               <T>Member write actions await your approval.</T>
             </span>
@@ -312,6 +342,12 @@ export default function TaskBoard(props: TaskBoardProps) {
                           {taskStateLabel(task.state)}
                         </span>
                       </span>
+                      {task.approval == null ? null : (
+                        <span className="flex items-center gap-1 text-xs text-muted-foreground">
+                          <CircleAlertIcon className="size-3 shrink-0" aria-hidden="true" />
+                          <T>Awaiting approval</T>
+                        </span>
+                      )}
                       <span className="flex items-center gap-1 text-xs text-muted-foreground">
                         <span>
                           <T>Owner</T>
@@ -350,6 +386,17 @@ export default function TaskBoard(props: TaskBoardProps) {
                     </button>
                     {selectedTaskId !== task.id ? null : (
                       <div className="flex flex-col gap-2 border-t border-border p-3 pt-2">
+                        {canApproveTask(task, props.paused) ? (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            aria-label={gt`Approve task`}
+                            disabled={busyAction !== null}
+                            onClick={() => void approveTask(task)}
+                          >
+                            <T>Approve task</T>
+                          </Button>
+                        ) : null}
                         {canStopTask(task, props.paused) ? (
                           <Button
                             variant="outline"

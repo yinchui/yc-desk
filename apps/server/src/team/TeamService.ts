@@ -15,6 +15,7 @@ import {
   type DeskPolicySnapshot,
   type DeskReceipt,
   type DeskSetupQuery,
+  type DeskTaskApproval,
   type EnvironmentId,
   type ModelSelection,
   type Roster,
@@ -215,6 +216,9 @@ const SCAN_ERROR_LOG_INTERVAL_MS = 30_000;
 /** How long an auto-routing decision may take before the post records without delivery. */
 const DESK_ROUTER_TIMEOUT_MS = 60_000;
 
+/** A queued task's approval window: the client approves with the snapshot fields before expiry. */
+const APPROVAL_TTL_MS = 10 * 60_000;
+
 /**
  * A canonical, key-order-insensitive identity for a decoded command body: a retry whose
  * body reorders keys or smuggles extra fields decodes to the same value and replays the
@@ -240,6 +244,7 @@ const make = Effect.gen(function* () {
   const store = yield* TeamStore.TeamStore;
   const bridge = yield* ThreadBridge.ThreadBridge;
   const scheduler = yield* Scheduler.Scheduler;
+  const schedulerRuntime = yield* Scheduler.SchedulerRuntime;
   const recovery = yield* Recovery.Recovery;
   const policy = yield* PolicyStore.PolicyStore;
   const router = yield* RouterSession.RouterSession;
@@ -464,6 +469,57 @@ const make = Effect.gen(function* () {
     revision: task.revision,
     artifact: task.artifact,
     error: task.error,
+    approval: null,
+  });
+
+  // The exact digest/plan the scheduler's next claim evaluates, plus a fresh expiry:
+  // only a real "ask" verdict on a queued/blocked task exposes an approval.
+  const taskApprovalOf = Effect.fn("TeamService.taskApprovalOf")(function* (
+    scope: TeamStore.TeamScope,
+    task: TeamStore.TaskRecord,
+    roster: Roster | null,
+  ) {
+    if (task.state !== "queued" && task.state !== "blocked") return null;
+    const member = roster?.members.find((entry) => entry.id === task.member) ?? null;
+    const now = yield* Clock.currentTimeMillis;
+    const provider = yield* schedulerRuntime.providerCapability(member?.instance ?? "");
+    const evaluation = yield* policy.evaluate({
+      workspace: scope.workspace,
+      room: scope.room,
+      level: member?.level ?? 1,
+      write: task.files.some((claim) => claim.write),
+      sensitive: false,
+      planned: true,
+      taskId: task.id,
+      attempt: task.attempt,
+      actionDigest: `${task.id}:${task.attempt}`,
+      planVersion: 1,
+      provider,
+      now,
+      executing: false,
+    });
+    if (evaluation.verdict !== "ask") return null;
+    return {
+      actionDigest: `${task.id}:${task.attempt}`,
+      planVersion: 1,
+      expiresAt: now + APPROVAL_TTL_MS,
+    } satisfies DeskTaskApproval;
+  });
+
+  const taskSnapshots = Effect.fn("TeamService.taskSnapshots")(function* (
+    scope: TeamStore.TeamScope,
+    tasks: readonly TeamStore.TaskRecord[],
+    roster: Roster | null,
+  ) {
+    return yield* Effect.forEach(
+      tasks,
+      (task) =>
+        Effect.gen(function* () {
+          const approval = yield* taskApprovalOf(scope, task, roster);
+          return { ...taskSnapshotOf(task), approval };
+        }),
+      { discard: false },
+    );
   });
 
   const memberRefs = (roster: Roster) =>
@@ -868,11 +924,44 @@ const make = Effect.gen(function* () {
         return yield* receipt();
       }
       case "approve": {
-        yield* requireTeam(workspace);
+        const record = yield* requireTeam(workspace);
         const body = yield* decodeDeskActionBody("approve", input.body).pipe(
           Effect.mapError(toDeskError),
         );
         // Only the authenticated user actor can approve; the body never carries an actor.
+        // The approval must match the live pending-approval projection: a fabricated or
+        // stale digest/plan/expiry never grants anything.
+        const task = yield* store.readTask(scope, body.taskId);
+        if (task.attempt !== body.attempt) {
+          return yield* deskFailure(
+            "stale",
+            `Task ${body.taskId} is at attempt ${task.attempt}, not ${body.attempt}; re-read before approving.`,
+          );
+        }
+        const roster = decodeStoredRoster(record.roster);
+        const expected = yield* taskApprovalOf(scope, task, roster);
+        if (expected === null) {
+          return yield* deskFailure(
+            "stale",
+            `Task ${body.taskId} is not awaiting approval; re-read the snapshot.`,
+          );
+        }
+        if (
+          body.actionDigest !== expected.actionDigest ||
+          body.planVersion !== expected.planVersion
+        ) {
+          return yield* deskFailure(
+            "stale",
+            `Task ${body.taskId} approval parameters no longer match the policy; re-read the snapshot.`,
+          );
+        }
+        const now = yield* Clock.currentTimeMillis;
+        if (body.expiresAt <= now) {
+          return yield* deskFailure(
+            "stale",
+            `Task ${body.taskId} approval window expired; re-read the snapshot.`,
+          );
+        }
         yield* policy.approve({
           actor: userActor(context),
           workspace,
@@ -883,6 +972,8 @@ const make = Effect.gen(function* () {
           planVersion: body.planVersion,
           expiresAt: body.expiresAt,
         });
+        // The bound approval now lets the queued task claim on its next evaluation.
+        yield* revalidateQueue(scope, environmentId, ProjectId.make(input.projectId));
         return yield* receipt();
       }
       case "policy": {
@@ -911,7 +1002,15 @@ const make = Effect.gen(function* () {
         const projectId = ProjectId.make(input.projectId);
         if (body.taskId === undefined) {
           // Whole-room pause: closes new claims and interrupts active runs.
-          yield* recovery.pause({ scope, environmentId, projectId });
+          const result = yield* recovery.pause({ scope, environmentId, projectId });
+          // A run the provider could not stop means the pause is not true yet for that task.
+          const stillRunning = result.tasks.find((outcome) => outcome.kind === "still-running");
+          if (stillRunning !== undefined) {
+            return yield* deskFailure(
+              "conflict",
+              `Task ${stillRunning.id} is still running: the provider has no stop capability or refused the interrupt; the room pause is incomplete.`,
+            );
+          }
         } else {
           if (body.attempt !== undefined) {
             const task = yield* store.readTask(scope, body.taskId);
@@ -922,22 +1021,42 @@ const make = Effect.gen(function* () {
               );
             }
           }
-          yield* recovery.cancel({
+          const outcome = yield* recovery.cancel({
             scope,
             environmentId,
             projectId,
             taskId: body.taskId,
           });
+          if (outcome.kind === "not-running") {
+            return yield* deskFailure(
+              "stale",
+              `Task ${body.taskId} is no longer running; re-read the snapshot before stopping.`,
+            );
+          }
+          if (outcome.kind === "still-running") {
+            return yield* deskFailure(
+              "conflict",
+              `Task ${body.taskId} is still running: the provider has no stop capability or refused the interrupt.`,
+            );
+          }
+          // "stopping" commits the stop; "terminal" marks the already-ended run failed.
+          // Both are true outcomes, never a false success.
         }
         return yield* receipt();
       }
       case "resume": {
         yield* decodeDeskActionBody("resume", input.body).pipe(Effect.mapError(toDeskError));
-        yield* recovery.resume({
+        const result = yield* recovery.resume({
           scope,
           environmentId,
           projectId: ProjectId.make(input.projectId),
         });
+        if (!result.reopened) {
+          return yield* deskFailure(
+            "policy",
+            `Resume denied for task(s) ${result.denied.join(", ")}; the room stays paused.`,
+          );
+        }
         return yield* receipt();
       }
       case "review": {
@@ -1211,6 +1330,7 @@ const make = Effect.gen(function* () {
       }
       const scope: TeamStore.TeamScope = { workspace, room: input.room };
       const tasks = yield* store.readTasks(scope);
+      const roster = decodeStoredRoster(record.roster);
       const paused = yield* store.isPaused(scope);
       // Only an unconfigured workspace holds genuinely parked requests: posts recorded in
       // team/solo mode were delivered through their own path and are never re-decisioned.
@@ -1222,12 +1342,12 @@ const make = Effect.gen(function* () {
         room: input.room,
         revision: record.revision,
         mode: record.mode,
-        roster: decodeStoredRoster(record.roster),
+        roster,
         pending,
         readyToDeliver,
         paused,
         policy: policySnapshotOf(record.policy),
-        tasks: tasks.map(taskSnapshotOf),
+        tasks: yield* taskSnapshots(scope, tasks, roster),
       } satisfies DeskSetupSnapshot;
     }).pipe(Effect.mapError(toDeskError));
   });

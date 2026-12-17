@@ -34,7 +34,7 @@ import {
   type DeskCommandOutcome,
   type PendingOriginalMessage,
 } from "./SetupView";
-import { applyStopReceipt, mergeTaskSnapshots } from "./Board";
+import { applyStopReceipt, isDeskRefreshCode, mergeTaskSnapshots } from "./Board";
 import TeamConversation from "./TeamConversation";
 import TaskBoard from "./TaskBoard";
 
@@ -103,6 +103,11 @@ export default function TeamShell(props: TeamShellProps) {
   // The board mounts on first open, then stays mounted (hidden) so its selection and
   // the conversation's subscription both survive the toggle without duplicate controls.
   const [boardMounted, setBoardMounted] = useState(false);
+  // Arrow keys rove between the two enabled tabs (the workflow tab stays disabled).
+  const moveTab = (next: "conversation" | "board") => {
+    setView(next);
+    document.getElementById(`yc-desk-tab-${next}`)?.focus();
+  };
   const [panelExpanded, setPanelExpanded] = useState(true);
   const [draftText, setDraftText] = useState("");
   const [tags, setTags] = useState<ReadonlyArray<string>>([]);
@@ -160,6 +165,8 @@ export default function TeamShell(props: TeamShellProps) {
     if (outcome.ok) {
       setDraft("");
       setTags([]);
+      // A post can create/start server tasks; the snapshot refresh feeds the board.
+      props.onRefreshTasks();
     } else {
       if (outcome.code === "pending") {
         // A crashed earlier attempt strands the receipt; a fresh requestId unblocks the retry
@@ -179,6 +186,7 @@ export default function TeamShell(props: TeamShellProps) {
       useTeamWorkspaceStore
         .getState()
         .setPolicy(workspace, { mode: next, level: props.policy.level });
+      props.onRefreshTasks();
     } else {
       setError(outcome.message);
     }
@@ -193,17 +201,25 @@ export default function TeamShell(props: TeamShellProps) {
     );
     if (outcome.ok) {
       // The receipt projection bumps the revision, so a stale snapshot can never roll it back.
-      useTeamWorkspaceStore
-        .getState()
-        .setTasks(workspace, mergeTaskSnapshots(props.tasks, [applyStopReceipt(task)]));
+      const state = useTeamWorkspaceStore.getState();
+      const record = state.workspaces[workspace];
+      if (record !== undefined) {
+        state.setTasks(workspace, mergeTaskSnapshots(record.tasks, [applyStopReceipt(task)]));
+      }
+      props.onRefreshTasks();
     } else {
+      if (isDeskRefreshCode(outcome.code)) props.onRefreshTasks();
       setError(`${memberName}: ${outcome.message}`);
     }
   };
 
   /** Board receipts land here: one projected task, merged only over a lower revision. */
   const updateTask = (task: DeskTaskSnapshot) => {
-    useTeamWorkspaceStore.getState().setTasks(workspace, mergeTaskSnapshots(props.tasks, [task]));
+    const state = useTeamWorkspaceStore.getState();
+    const record = state.workspaces[workspace];
+    if (record !== undefined) {
+      state.setTasks(workspace, mergeTaskSnapshots(record.tasks, [task]));
+    }
   };
 
   const pauseTeam = async () => {
@@ -211,7 +227,9 @@ export default function TeamShell(props: TeamShellProps) {
     const outcome = await props.deskRun("stop", {}, newDeskRequestId());
     if (outcome.ok) {
       useTeamWorkspaceStore.getState().setPaused(workspace, true);
+      props.onRefreshTasks();
     } else {
+      if (isDeskRefreshCode(outcome.code)) props.onRefreshTasks();
       setError(outcome.message);
     }
   };
@@ -221,7 +239,9 @@ export default function TeamShell(props: TeamShellProps) {
     const outcome = await props.deskRun("resume", {}, newDeskRequestId());
     if (outcome.ok) {
       useTeamWorkspaceStore.getState().setPaused(workspace, false);
+      props.onRefreshTasks();
     } else {
+      if (isDeskRefreshCode(outcome.code)) props.onRefreshTasks();
       setError(outcome.message);
     }
   };
@@ -390,7 +410,16 @@ export default function TeamShell(props: TeamShellProps) {
             <button
               type="button"
               role="tab"
+              id="yc-desk-tab-conversation"
+              aria-controls="yc-desk-panel-conversation"
               aria-selected={view === "conversation"}
+              tabIndex={view === "conversation" ? 0 : -1}
+              onKeyDown={(event) => {
+                if (event.key === "ArrowRight") {
+                  event.preventDefault();
+                  moveTab("board");
+                }
+              }}
               onClick={() => setView("conversation")}
               className={cn(
                 "rounded-lg px-3 py-1.5 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
@@ -404,7 +433,16 @@ export default function TeamShell(props: TeamShellProps) {
             <button
               type="button"
               role="tab"
+              id="yc-desk-tab-board"
+              aria-controls="yc-desk-panel-board"
               aria-selected={view === "board"}
+              tabIndex={view === "board" ? 0 : -1}
+              onKeyDown={(event) => {
+                if (event.key === "ArrowLeft") {
+                  event.preventDefault();
+                  moveTab("conversation");
+                }
+              }}
               onClick={() => {
                 setBoardMounted(true);
                 setView("board");
@@ -432,6 +470,9 @@ export default function TeamShell(props: TeamShellProps) {
 
         <div className="flex min-h-0 flex-1 justify-center">
           <div
+            id="yc-desk-panel-conversation"
+            role="tabpanel"
+            aria-labelledby="yc-desk-tab-conversation"
             className={cn(
               "w-full max-w-[900px] flex-col",
               view === "conversation" ? "flex" : "hidden",
@@ -451,6 +492,9 @@ export default function TeamShell(props: TeamShellProps) {
           </div>
           {!boardMounted ? null : (
             <div
+              id="yc-desk-panel-board"
+              role="tabpanel"
+              aria-labelledby="yc-desk-tab-board"
               className={cn(
                 "min-h-0 w-full max-w-[900px] flex-col",
                 view === "board" ? "flex" : "hidden",

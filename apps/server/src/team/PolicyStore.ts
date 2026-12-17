@@ -210,7 +210,10 @@ const parseApproval = (raw: string): ApprovalRecord | null => {
   if (!isInt(attempt)) return null;
   if (typeof actionDigest !== "string") return null;
   if (!isInt(planVersion)) return null;
-  if (!isInt(policyVersion) || policyVersion <= 0) return null;
+  // Version 0 is the default un-configured policy (C/level 1); approvals bound to it
+  // stay valid until the first policy action bumps the version, matching `evaluate`'s
+  // equality check against the loaded policy's version.
+  if (!isInt(policyVersion) || policyVersion < 0) return null;
   if (!isFiniteNumber(expiresAt)) return null;
   return { taskId, attempt, actionDigest, planVersion, policyVersion, expiresAt };
 };

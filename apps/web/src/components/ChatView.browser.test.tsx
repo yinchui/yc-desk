@@ -2016,3 +2016,184 @@ it("C15 对话与看板切换保留草稿、成员标签与订阅，工作流入
   expect(countOf('[data-member-tag="m1"]')).toBe(1);
   expect(subscribes).toHaveLength(1);
 });
+
+it("C15 发布后重读快照，切到看板即可见服务端新任务", async () => {
+  const deskCommands: DeskCommand[] = [];
+  let setup = deskTeamSetupSnapshot({ tasks: [] });
+  let setupReads = 0;
+  using _desk = answerRpc(WS_METHODS.deskCommand, (input: DeskCommand) => {
+    deskCommands.push(input);
+    if (input.action === "post") {
+      setup = deskTeamSetupSnapshot({
+        tasks: [{ ...deskFailedTask(), state: "running", error: null, artifact: null }],
+      });
+    }
+    return Effect.succeed({ id: input.requestId, revision: 2 });
+  });
+  await using _app = await renderDeskThread("thread-c15-post-fresh", deskTeamSetupSnapshot());
+  using _setup = answerRpc(WS_METHODS.deskSetup, () => {
+    setupReads += 1;
+    return Effect.succeed(setup);
+  });
+
+  await expect.element(page.getByText("Team conversation").first()).toBeVisible();
+  await userEvent.click(teamEditor());
+  await insertText("fresh task please");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(deskCommands.some((command) => command.action === "post")).toBe(true),
+  );
+
+  // The post receipt re-read the snapshot; the board shows the server's new task at once.
+  await page.getByRole("tab", { name: "Board" }).click();
+  await vi.waitFor(() =>
+    expect(countOf('[data-task-column="running"] [data-task-card="t1"]')).toBe(1),
+  );
+  // Event-driven refresh only: exactly one snapshot re-read after the post receipt.
+  expect(setupReads).toBe(1);
+});
+
+it("C15 看板审批仅发送快照字段，成功后重读快照显示运行", async () => {
+  const deskCommands: DeskCommand[] = [];
+  const approval = { actionDigest: "t1:1", planVersion: 1, expiresAt: 6_000_000 };
+  let setup = deskTeamSetupSnapshot({
+    tasks: [{ ...deskFailedTask(), state: "queued", attempt: 1, revision: 2, approval }],
+  });
+  let setupReads = 0;
+  using _desk = answerRpc(WS_METHODS.deskCommand, (input: DeskCommand) => {
+    deskCommands.push(input);
+    if (input.action === "approve") {
+      setup = deskTeamSetupSnapshot({
+        tasks: [{ ...deskFailedTask(), state: "running", attempt: 1, revision: 3, error: null }],
+      });
+    }
+    return Effect.succeed({ id: input.requestId, revision: 2 });
+  });
+  await using _app = await renderDeskThread(
+    "thread-c15-approve",
+    deskTeamSetupSnapshot({
+      tasks: [{ ...deskFailedTask(), state: "queued", attempt: 1, revision: 2, approval }],
+    }),
+  );
+  using _setup = answerRpc(WS_METHODS.deskSetup, () => {
+    setupReads += 1;
+    return Effect.succeed(setup);
+  });
+
+  await page.getByRole("tab", { name: "Board" }).click();
+  await page.getByRole("button", { name: /Check units/ }).click();
+  await expect.element(page.getByText("Awaiting approval")).toBeVisible();
+  await page.getByRole("button", { name: "Approve task" }).click();
+  // The command carries exactly the snapshot's approval fields, never a client digest.
+  await vi.waitFor(() =>
+    expect(deskCommands.some((command) => command.action === "approve")).toBe(true),
+  );
+  const approveCommand = deskCommands.find((command) => command.action === "approve");
+  expect(approveCommand?.revision).toBe(2);
+  expect(approveCommand?.body).toEqual({
+    taskId: "t1",
+    attempt: 1,
+    actionDigest: "t1:1",
+    planVersion: 1,
+    expiresAt: 6_000_000,
+  });
+  // The refreshed snapshot moved the task to running and cleared the approval.
+  await vi.waitFor(() =>
+    expect(countOf('[data-task-column="running"] [data-task-card="t1"]')).toBe(1),
+  );
+  expect(countOf('button[aria-label="Approve task"]')).toBe(0);
+  expect(setupReads).toBe(1);
+});
+
+it("C15 审批失败重读快照并内联报错", async () => {
+  const deskCommands: DeskCommand[] = [];
+  const approval = { actionDigest: "t1:1", planVersion: 1, expiresAt: 6_000_000 };
+  let setup = deskTeamSetupSnapshot({
+    tasks: [{ ...deskFailedTask(), state: "queued", attempt: 1, revision: 2, approval }],
+  });
+  let setupReads = 0;
+  using _desk = answerRpc(WS_METHODS.deskCommand, (input: DeskCommand) => {
+    deskCommands.push(input);
+    if (input.action === "approve") {
+      setup = deskTeamSetupSnapshot({
+        tasks: [{ ...deskFailedTask(), state: "running", attempt: 1, revision: 3, error: null }],
+      });
+      return Effect.fail(new DeskCommandCoded({ code: "stale", message: "approval moved on" }));
+    }
+    return Effect.succeed({ id: input.requestId, revision: 2 });
+  });
+  await using _app = await renderDeskThread(
+    "thread-c15-approve-fail",
+    deskTeamSetupSnapshot({
+      tasks: [{ ...deskFailedTask(), state: "queued", attempt: 1, revision: 2, approval }],
+    }),
+  );
+  using _setup = answerRpc(WS_METHODS.deskSetup, () => {
+    setupReads += 1;
+    return Effect.succeed(setup);
+  });
+
+  await page.getByRole("tab", { name: "Board" }).click();
+  await page.getByRole("button", { name: /Check units/ }).click();
+  await page.getByRole("button", { name: "Approve task" }).click();
+  await expect.element(page.getByRole("alert")).toHaveTextContent("approval moved on");
+  await vi.waitFor(() => expect(setupReads).toBeGreaterThanOrEqual(1));
+  // The fresh snapshot shows the truth: the task runs and the stale approve entry is gone.
+  await vi.waitFor(() =>
+    expect(countOf('[data-task-column="running"] [data-task-card="t1"]')).toBe(1),
+  );
+  expect(countOf('button[aria-label="Approve task"]')).toBe(0);
+  expect(deskCommands.filter((command) => command.action === "approve")).toHaveLength(1);
+});
+
+it("C15 停止与暂停/恢复成功后重读快照保持看板新鲜", async () => {
+  const deskCommands: DeskCommand[] = [];
+  const setup = deskTeamSetupSnapshot({
+    tasks: [{ ...deskFailedTask(), state: "running", error: null, artifact: null }],
+  });
+  let setupReads = 0;
+  using _desk = answerDeskCommands(deskCommands);
+  await using _app = await renderDeskThread("thread-c15-stop-refresh", setup);
+  using _setup = answerRpc(WS_METHODS.deskSetup, () => {
+    setupReads += 1;
+    return Effect.succeed(setup);
+  });
+
+  await page.getByRole("tab", { name: "Board" }).click();
+  await page.getByRole("button", { name: /Check units/ }).click();
+  await page.getByRole("button", { name: "Stop task" }).click();
+  await vi.waitFor(() =>
+    expect(
+      deskCommands.some(
+        (command) =>
+          command.action === "stop" &&
+          (command.body as { readonly taskId?: unknown }).taskId === "t1",
+      ),
+    ).toBe(true),
+  );
+  // The receipt projection shows stopping; stopping still maps to the running column.
+  await vi.waitFor(() =>
+    expect(countOf('[data-task-column="running"] [data-task-card="t1"]')).toBe(1),
+  );
+  await expect.element(page.getByText("Stopping")).toBeVisible();
+
+  const board = page.getByRole("group", { name: "Task board" });
+  await board.getByRole("button", { name: "Pause team" }).click();
+  await vi.waitFor(() =>
+    expect(
+      deskCommands.some(
+        (command) =>
+          command.action === "stop" &&
+          (command.body as { readonly taskId?: unknown }).taskId === undefined,
+      ),
+    ).toBe(true),
+  );
+  await expect.element(board.getByRole("button", { name: "Resume team" })).toBeVisible();
+  await board.getByRole("button", { name: "Resume team" }).click();
+  await vi.waitFor(() =>
+    expect(deskCommands.some((command) => command.action === "resume")).toBe(true),
+  );
+  // One snapshot re-read per successful mutating command (stop, pause, resume) — and no more.
+  await vi.waitFor(() => expect(setupReads).toBe(3));
+  expect(setupReads).toBe(3);
+});

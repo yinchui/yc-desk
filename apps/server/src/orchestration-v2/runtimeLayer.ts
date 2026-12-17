@@ -354,6 +354,9 @@ export const layerTeam = TeamService.layer.pipe(
           ),
         ),
       ),
+      // TeamService computes the pending-approval projection itself (same capability the
+      // scheduler evaluates with), so the runtime is provided at the service level too.
+      layerTeamSchedulerRuntime,
       // C12 owns isolated worktree provisioning; GitWorkflowService is provided at app level.
       TeamDeskWorktreeProvisioner.layer,
     ),
