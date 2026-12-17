@@ -29,6 +29,7 @@ const ALL_YC_TABLES = [
   "yc_binding",
   "yc_delivery",
   "yc_event",
+  "yc_isolation",
   "yc_relay",
   "yc_request",
   "yc_task",
