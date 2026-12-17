@@ -47,35 +47,6 @@ export class AdvisorSession extends Context.Service<
   }
 >()("t3/team/AdvisorSession") {}
 
-const AdvisorOutputSchema: Readonly<Record<string, Schema.Json>> = {
-  type: "object",
-  additionalProperties: false,
-  required: ["reply", "leader", "members"],
-  properties: {
-    reply: { type: "string" },
-    leader: { type: "string" },
-    members: {
-      type: "array",
-      items: {
-        type: "object",
-        additionalProperties: false,
-        required: ["id", "name", "role", "prompt", "instance", "model", "effort", "tools", "level"],
-        properties: {
-          id: { type: "string" },
-          name: { type: "string" },
-          role: { type: "string" },
-          prompt: { type: "string" },
-          instance: { type: "string" },
-          model: { type: "string" },
-          effort: { type: "string" },
-          tools: { type: "array", items: { type: "string" } },
-          level: { type: "integer", minimum: 0, maximum: 4 },
-        },
-      },
-    },
-  },
-};
-
 const AdvisorMemberProposal = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
@@ -147,14 +118,43 @@ const advisorPrompt = (input: {
     "Latest user message:",
     clip(input.message.trim()),
     "",
-    "Return JSON matching the required schema. reply: concise advice, explanation, or follow-up",
-    "questions for the user. members: the complete proposed roster, each with unique id, name,",
-    "role, prompt (responsibilities/instructions), instance, model, effort (empty string if",
-    "none), tools (array of strings), level (0 read-only, 1 approve every write, 2 approve the",
-    "plan first, 3 plan and execute, 4 work until done). leader: a member id or empty string",
-    "for none. The same agent instance may be used for multiple members with different roles.",
-    "If you need more information, return an empty members array and ask in reply.",
+    "Return ONLY one JSON object in your final answer (no markdown fences, no extra prose)",
+    "with this shape:",
+    '{"reply":"...","leader":"member-id-or-empty","members":[{"id":"...","name":"...",',
+    '"role":"...","prompt":"...","instance":"candidate-instance","model":"candidate-model",',
+    '"effort":"...or empty","tools":["..."],"level":0}]}',
+    "reply: concise advice, explanation, or follow-up questions for the user. members: the",
+    "complete proposed roster, each with unique id, name, role, prompt",
+    "(responsibilities/instructions), instance, model, effort (empty string if none), tools",
+    "(array of strings), level (0 read-only, 1 approve every write, 2 approve the plan first,",
+    "3 plan and execute, 4 work until done). leader: a member id or empty string for none. The",
+    "same agent instance may be used for multiple members with different roles. If you need",
+    "more information, return an empty members array and ask in reply. Do not call tools.",
   ].join("\n");
+};
+
+const parseJsonObject = (text: string): unknown | null => {
+  const trimmed = text.trim();
+  const tryParse = (candidate: string): unknown | null => {
+    try {
+      const parsed = JSON.parse(candidate) as unknown;
+      return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+        ? parsed
+        : null;
+    } catch {
+      return null;
+    }
+  };
+  const direct = tryParse(trimmed);
+  if (direct !== null) return direct;
+  if (trimmed.startsWith("```")) {
+    const stripped = trimmed.replace(/^```[a-zA-Z0-9_-]*\s*/, "").replace(/\s*```$/, "");
+    const fenced = tryParse(stripped);
+    if (fenced !== null) return fenced;
+  }
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  return start >= 0 && end > start ? tryParse(trimmed.slice(start, end + 1)) : null;
 };
 
 const normalizeRoster = (
@@ -301,7 +301,6 @@ const make = Effect.gen(function* () {
         attachments: [],
         mode: "queue",
         freshContext: true,
-        outputSchema: AdvisorOutputSchema,
         modelSelection: input.advisor,
         createdBy: "user",
         creationSource: "web",
@@ -328,7 +327,6 @@ const make = Effect.gen(function* () {
         threadId: ensured.value.threadId,
         runId: sent.value.run.id,
         timeoutMs: ADVISOR_TIMEOUT_MS,
-        untilOutput: true,
       })
       .pipe(
         Effect.map((value) => ({ ok: true as const, value })),
@@ -351,14 +349,42 @@ const make = Effect.gen(function* () {
         "The local advisor timed out. Try again or continue with manual setup.",
       );
     }
+    const runId = waited.value.run?.id ?? sent.value.run.id;
+    // Plan + approval-required threads cannot reliably call the submit-output tool, so the
+    // advisor prompt asks for a JSON final answer. Prefer an explicit structured output if one
+    // exists, otherwise read the final assistant_message turn item for this run. This keeps
+    // the read-only contract: no tools or project writes are needed to produce the draft.
+    const records = yield* tm
+      .getThreadRecords(ensured.value.threadId, ["turnItems"], {
+        turnItemRunIds: [runId],
+        turnItemTypes: ["assistant_message"],
+      })
+      .pipe(Effect.orElseSucceed(() => null));
+    let assistantText: string | null = null;
+    if (records !== null) {
+      for (const item of [...records.turnItems].reverse()) {
+        if (item.type === "assistant_message" && item.text.trim() !== "") {
+          assistantText = item.text;
+          break;
+        }
+      }
+    }
     const outputValue = waited.value.run?.output?.value;
-    if (outputValue === undefined) {
+    const rawProposal =
+      outputValue !== undefined
+        ? typeof outputValue === "string"
+          ? parseJsonObject(outputValue)
+          : outputValue
+        : assistantText === null
+          ? null
+          : parseJsonObject(assistantText);
+    if (rawProposal === null) {
       return yield* fail(
         "advisor",
-        "The local advisor returned no proposal. Ask it again or continue with manual setup.",
+        "The local advisor returned no usable proposal. Ask it again or continue with manual setup.",
       );
     }
-    const proposal = yield* decodeAdvisorProposal(outputValue).pipe(
+    const proposal = yield* decodeAdvisorProposal(rawProposal).pipe(
       Effect.orElseSucceed(() => null),
     );
     if (proposal === null) {

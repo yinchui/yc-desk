@@ -292,6 +292,7 @@ type FakeState = {
   sendError: unknown | null;
   sendInputs: Array<Record<string, unknown>>;
   advisorOutput: unknown | null;
+  advisorMessage: string | null;
   advisorTimedOut: boolean;
   advisorWaitInputs: Array<Record<string, unknown>>;
   readonly interruptCalls: ThreadManagementInterruptInput[];
@@ -315,14 +316,15 @@ const makeFakeState = (): FakeState => ({
   startCalls: 0,
   createCalls: 0,
   sendError: null,
+  sendInputs: [],
+  advisorOutput: null,
+  advisorMessage: null,
+  advisorTimedOut: false,
+  advisorWaitInputs: [],
   interruptCalls: [],
   interruptMode: "requested",
   interruptError: null,
   onSend: null,
-  sendInputs: [],
-  advisorOutput: null,
-  advisorTimedOut: false,
-  advisorWaitInputs: [],
 });
 
 class FakeThreadNotFound extends Schema.TaggedError<FakeThreadNotFound>()("FakeThreadNotFound", {
@@ -439,7 +441,10 @@ const makeFakeTm = (state: FakeState) => {
     getThreadRecords: (
       threadId: string,
       fields: ReadonlyArray<string>,
-      _filter?: { readonly runForMessageId?: string },
+      filter?: {
+        readonly runForMessageId?: string;
+        readonly turnItemRunIds?: ReadonlyArray<string>;
+      },
     ) =>
       Effect.gen(function* () {
         const thread = state.threads.get(threadId);
@@ -449,7 +454,21 @@ const makeFakeTm = (state: FakeState) => {
               .filter(([, tid]) => tid === threadId)
               .map(([runId]) => state.runs.get(runId)!)
           : [];
-        return { thread, runs } as unknown;
+        const turnItems =
+          fields.includes("turnItems") && state.advisorMessage !== null
+            ? [
+                {
+                  id: "advisor-item-1",
+                  type: "assistant_message",
+                  text: state.advisorMessage,
+                  runId:
+                    filter?.turnItemRunIds?.[0] ??
+                    [...state.threadByRun.values()].at(-1) ??
+                    "run:advisor",
+                },
+              ]
+            : [];
+        return { thread, runs, turnItems } as unknown;
       }),
     interruptThread: (input: ThreadManagementInterruptInput) =>
       Effect.gen(function* () {
@@ -672,7 +691,7 @@ it.effect("YC Desk 讨论顾问只生成草案：独立只读线程、规范化 
     yield* runMigrations();
     const sql = yield* SqlClient.SqlClient;
     const state = makeFakeState();
-    state.advisorOutput = {
+    state.advisorMessage = `\`\`\`json\n${JSON.stringify({
       reply: "建议一名协调者和一名分析师。",
       leader: "lead",
       members: [
@@ -710,7 +729,7 @@ it.effect("YC Desk 讨论顾问只生成草案：独立只读线程、规范化 
           level: 1,
         },
       ],
-    };
+    })}\n\`\`\``;
     return yield* withStack(
       state,
       undefined,
@@ -747,7 +766,7 @@ it.effect("YC Desk 讨论顾问只生成草案：独立只读线程、规范化 
         assert.strictEqual(send["freshContext"], true);
         assert.deepStrictEqual(send["modelSelection"], TEST_MODEL);
         assert.deepStrictEqual(send["attachments"], []);
-        assert.isDefined(send["outputSchema"]);
+        assert.isUndefined(send["outputSchema"]);
         const prompt = String(send["text"]);
         assert.include(prompt, "Analyze the lab measurements and prepare the report.");
         assert.include(prompt, "Please propose the roles and division of work.");
@@ -773,7 +792,7 @@ it.effect("YC Desk 讨论顾问只生成草案：独立只读线程、规范化 
 
         // Continuing the conversation reuses the independent thread, includes the prior
         // exchange and current draft, and can return a refined draft.
-        state.advisorOutput = {
+        state.advisorMessage = JSON.stringify({
           reply: "Updated draft with clearer responsibilities.",
           leader: "lead",
           members: [
@@ -789,7 +808,7 @@ it.effect("YC Desk 讨论顾问只生成草案：独立只读线程、规范化 
               level: 2,
             },
           ],
-        };
+        });
         const second = yield* service.discuss(
           {
             projectId: TEST_PROJECT,
@@ -817,7 +836,7 @@ it.effect("YC Desk 讨论顾问只生成草案：独立只读线程、规范化 
         assert.include(prompt2, "Make the lead responsible for review too.");
         assert.include(prompt2, '"leader":"lead"');
         assert.strictEqual(state.advisorWaitInputs.length, 2);
-        assert.strictEqual(state.advisorWaitInputs[0]!["untilOutput"], true);
+        assert.isUndefined(state.advisorWaitInputs[0]!["untilOutput"]);
       }),
       sql,
     );
@@ -937,7 +956,8 @@ it.effect("YC Desk 讨论顾问对篡改线程、无效输出、超时与发送�
         assert.strictEqual(state.sendCalls, 1);
 
         state.advisorTimedOut = false;
-        state.advisorOutput = { reply: 123, leader: "", members: [] };
+        state.advisorOutput = null;
+        state.advisorMessage = "not valid json";
         const invalidOutput = yield* service
           .discuss({ ...input, requestId: "advisor-fail-3" }, DESK_CTX)
           .pipe(Effect.result);
@@ -946,7 +966,7 @@ it.effect("YC Desk 讨论顾问对篡改线程、无效输出、超时与发送�
           assert.strictEqual(invalidOutput.failure.code, "advisor");
         }
 
-        state.advisorOutput = { reply: "ok", leader: "", members: [] };
+        state.advisorMessage = JSON.stringify({ reply: "ok", leader: "", members: [] });
         state.sendError = { _tag: "ThreadManagementFailure" };
         const sendFailed = yield* service
           .discuss({ ...input, requestId: "advisor-fail-4" }, DESK_CTX)
