@@ -1,4 +1,5 @@
 import {
+  CommandId,
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
   EnvironmentId,
@@ -22,6 +23,8 @@ import { ProjectStoreV2, ProjectStoreV2Error } from "../orchestration-v2/Project
 import {
   ThreadManagementError,
   ThreadManagementService,
+  type ThreadManagementInterruptInput,
+  type ThreadManagementInterruptResult,
   type ThreadManagementSendInput,
 } from "../orchestration-v2/ThreadManagementService.ts";
 import {
@@ -40,6 +43,27 @@ export const sendQueued = (
   tm: ThreadManagementService["Service"],
   input: ThreadManagementSendInput,
 ) => tm.sendToThread({ ...input, mode: "queue" });
+
+/** The interrupt command id, namespaced per task attempt so a duplicate stop replays the same id. */
+export const interruptCommandId = (
+  workspace: string,
+  room: string,
+  taskId: string,
+  member: string,
+  attempt: number,
+): CommandId =>
+  CommandId.make(
+    [
+      "command",
+      "desk",
+      "interrupt",
+      encodeURIComponent(workspace),
+      encodeURIComponent(room),
+      encodeURIComponent(taskId),
+      encodeURIComponent(member),
+      String(attempt),
+    ].join(":"),
+  );
 
 /** A worktree-based thread is built from the committed ref only; nothing dirty is copied. */
 const WORKTREE_COMMITTED_NOTICE =
@@ -96,6 +120,21 @@ export type RouterThreadResult = {
   readonly commandId: ReturnType<typeof routerCreateCommandId>;
 };
 
+export type InterruptRequest = {
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly scope: TeamStore.TeamScope;
+  readonly member: string;
+  readonly commandId: CommandId;
+  readonly runId: RunId | null;
+};
+
+/** Receipt + current status probe for one delivery, feeding `Recovery.reconcile`. */
+export type DeliveryProbe = {
+  readonly receipt: boolean;
+  readonly status: string;
+};
+
 export class ThreadBridgeOwnershipError extends Schema.TaggedError<ThreadBridgeOwnershipError>()(
   "ThreadBridgeOwnershipError",
   {
@@ -133,6 +172,16 @@ export class ThreadBridge extends Context.Service<
     readonly ensureRouterThread: (
       input: RouterThreadInput,
     ) => Effect.Effect<RouterThreadResult, ThreadBridgeError>;
+    /** Stops a member's task run with the recorded ids, after verifying scope ownership. */
+    readonly interrupt: (
+      input: InterruptRequest,
+    ) => Effect.Effect<ThreadManagementInterruptResult, ThreadBridgeError>;
+    /** Reads the receipt and current run status so recovery never guesses about side effects. */
+    readonly probeDelivery: (input: {
+      readonly threadId: ThreadId;
+      readonly commandId: CommandId;
+      readonly runId: string | null;
+    }) => Effect.Effect<DeliveryProbe, ThreadBridgeError>;
   }
 >()("t3/team/ThreadBridge") {}
 
@@ -429,7 +478,48 @@ const make = Effect.gen(function* () {
     return { threadId, commandId } satisfies RouterThreadResult;
   });
 
-  return ThreadBridge.of({ deliver, ensureRouterThread });
+  const interrupt = Effect.fn("ThreadBridge.interrupt")(function* (input: InterruptRequest) {
+    yield* verifyScope({
+      workspace: input.scope.workspace,
+      environmentId: input.environmentId,
+      projectId: input.projectId,
+    });
+    const threadId = memberThreadId(input.scope.workspace, input.scope.room, input.member);
+    const interruptInput: ThreadManagementInterruptInput = {
+      projectId: input.projectId,
+      commandId: input.commandId,
+      threadId,
+      ...(input.runId === null ? {} : { runId: input.runId }),
+    };
+    return yield* tm.interruptThread(interruptInput);
+  });
+
+  const probeDelivery = Effect.fn("ThreadBridge.probeDelivery")(function* (input: {
+    readonly threadId: ThreadId;
+    readonly commandId: CommandId;
+    readonly runId: string | null;
+  }) {
+    const receipt = yield* tm.hasReceipt(input.commandId);
+    if (!receipt) {
+      // No dispatch receipt: safe to send only when no run id was ever recorded.
+      return {
+        receipt: false,
+        status: input.runId === null ? "neverSent" : "uncertain",
+      } satisfies DeliveryProbe;
+    }
+    if (input.runId === null) {
+      // A receipt without a recorded run id: the outcome record was lost.
+      return { receipt: true, status: "missing" } satisfies DeliveryProbe;
+    }
+    const records = yield* tm
+      .getThreadRecords(input.threadId, ["runs"])
+      .pipe(Effect.orElseSucceed(() => null));
+    const run =
+      records === null ? undefined : records.runs.find((candidate) => candidate.id === input.runId);
+    return { receipt: true, status: run?.status ?? "missing" } satisfies DeliveryProbe;
+  });
+
+  return ThreadBridge.of({ deliver, ensureRouterThread, interrupt, probeDelivery });
 });
 
 export const layer = Layer.effect(ThreadBridge, make);

@@ -39,6 +39,7 @@ export type TaskState =
   | "queued"
   | "claimed"
   | "running"
+  | "stopping"
   | "review"
   | "accepted"
   | "failed"
@@ -245,6 +246,13 @@ export interface RequestRecord {
 
 const NEW_POLICY = "{}";
 
+/** B11 room pause marker lives as a stable yc_event id; it closes new claims without a migration. */
+const PAUSE_EVENT_ID = "pause";
+const PAUSE_BODY = JSON.stringify({ type: "pause" });
+
+const encodeAssignBody = (taskId: string, from: string, to: string, attempt: number): string =>
+  JSON.stringify({ type: "assign", taskId, from, to, attempt });
+
 const encodeThreadArchiveBody = (member: string, thread: string, replacedBy: string): string =>
   JSON.stringify({ type: "thread-archived", member, thread, replacedBy });
 
@@ -255,6 +263,7 @@ const TASK_STATES: readonly string[] = [
   "queued",
   "claimed",
   "running",
+  "stopping",
   "review",
   "accepted",
   "failed",
@@ -264,8 +273,8 @@ const TASK_STATES: readonly string[] = [
 const isTaskState = (value: unknown): value is TaskState =>
   typeof value === "string" && TASK_STATES.includes(value);
 
-/** Tasks in these states hold a capacity slot: claimed reserves one, running uses one. */
-const ACTIVE_TASK_STATES: ReadonlySet<TaskState> = new Set(["claimed", "running"]);
+/** Tasks in these states hold a capacity slot: claimed reserves one, running uses one, stopping still holds it. */
+const ACTIVE_TASK_STATES: ReadonlySet<TaskState> = new Set(["claimed", "running", "stopping"]);
 
 const isClaim = (value: unknown): value is Claim =>
   typeof value === "object" &&
@@ -459,6 +468,36 @@ export class TeamStore extends Context.Service<
     readonly claimTaskAndReserve: (
       input: ClaimTaskReserveInput,
     ) => Effect.Effect<ClaimTaskReserveResult, TeamStoreError>;
+    /** claimed|running -> stopping; idempotent once already stopping. */
+    readonly stopTask: (
+      scope: TeamScope,
+      id: string,
+      revision: number,
+    ) => Effect.Effect<TaskRecord, TeamStoreError>;
+    /** Reads one task, throwing the shared not-found/corrupt errors otherwise. */
+    readonly readTask: (scope: TeamScope, id: string) => Effect.Effect<TaskRecord, TeamStoreError>;
+    /** Reassigns a queued|failed|blocked task to a new member with a fresh attempt. */
+    readonly reassignTask: (
+      scope: TeamScope,
+      id: string,
+      revision: number,
+      member: string,
+    ) => Effect.Effect<TaskRecord, TeamStoreError>;
+    /** Writes or clears the room pause marker that closes new claims. */
+    readonly setPaused: (scope: TeamScope, paused: boolean) => Effect.Effect<void, TeamStoreError>;
+    /** True when the room is paused and new claims must stay queued. */
+    readonly isPaused: (scope: TeamScope) => Effect.Effect<boolean, TeamStoreError>;
+    /** Every delivery row in the room with its reconstructed send input, for restart reconciliation. */
+    readonly readDeliveries: (scope: TeamScope) => Effect.Effect<
+      readonly {
+        readonly key: Attempt;
+        readonly command: string;
+        readonly state: DeliveryState;
+        readonly run: string | null;
+        readonly input: ThreadManagementSendInput;
+      }[],
+      TeamStoreError
+    >;
   }
 >()("t3/team/TeamStore") {}
 
@@ -923,6 +962,8 @@ const make = Effect.gen(function* () {
     id: string,
     revision: number,
   ) {
+    // B11 pause: a paused room never moves queued -> claimed.
+    if (yield* isPaused(scope)) return null;
     return yield* sql.withTransaction(
       Effect.gen(function* () {
         const task = yield* loadTask(scope, id);
@@ -1074,13 +1115,13 @@ const make = Effect.gen(function* () {
           });
         }
         if (task.state === "failed") return task;
-        if (task.state !== "claimed" && task.state !== "running") {
+        if (task.state !== "claimed" && task.state !== "running" && task.state !== "stopping") {
           return yield* new TeamStoreTaskStateError({
             workspace: scope.workspace,
             room: scope.room,
             id,
             state: task.state,
-            expected: "claimed|running",
+            expected: "claimed|running|stopping",
           });
         }
         const updated = yield* updateTaskRow(
@@ -1202,6 +1243,171 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const stopTask = Effect.fn("TeamStore.stopTask")(function* (
+    scope: TeamScope,
+    id: string,
+    revision: number,
+  ) {
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const task = yield* loadTask(scope, id);
+        if (task.revision !== revision) {
+          return yield* new TeamStoreTaskRevisionConflictError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            revision,
+            actual: task.revision,
+          });
+        }
+        if (task.state === "stopping") return task;
+        if (task.state !== "claimed" && task.state !== "running") {
+          return yield* new TeamStoreTaskStateError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            state: task.state,
+            expected: "claimed|running",
+          });
+        }
+        const updated = yield* updateTaskRow(
+          scope,
+          id,
+          revision,
+          taskBodyOf({ ...task, state: "stopping" }),
+        );
+        if (updated.length === 0) {
+          return yield* new TeamStoreTaskRevisionConflictError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            revision,
+            actual: task.revision,
+          });
+        }
+        return { ...task, state: "stopping" as const, revision: updated[0]!.revision };
+      }),
+    );
+  });
+
+  const readTask = Effect.fn("TeamStore.readTask")(function* (scope: TeamScope, id: string) {
+    return yield* loadTask(scope, id);
+  });
+
+  const reassignTask = Effect.fn("TeamStore.reassignTask")(function* (
+    scope: TeamScope,
+    id: string,
+    revision: number,
+    member: string,
+  ) {
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const task = yield* loadTask(scope, id);
+        if (task.revision !== revision) {
+          return yield* new TeamStoreTaskRevisionConflictError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            revision,
+            actual: task.revision,
+          });
+        }
+        // Reassignment never runs beside an active writer; the old run must be stopped first.
+        if (task.state !== "queued" && task.state !== "failed" && task.state !== "blocked") {
+          return yield* new TeamStoreTaskStateError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            state: task.state,
+            expected: "queued|failed|blocked",
+          });
+        }
+        const nextAttempt = task.attempt + 1;
+        yield* postEvent(
+          scope,
+          `assign:${id}:${nextAttempt}`,
+          encodeAssignBody(id, task.member, member, nextAttempt),
+        );
+        const next: TaskRecord = {
+          ...task,
+          member,
+          attempt: nextAttempt,
+          state: "queued",
+          artifact: null,
+          error: null,
+        };
+        const updated = yield* updateTaskRow(scope, id, revision, taskBodyOf(next));
+        if (updated.length === 0) {
+          return yield* new TeamStoreTaskRevisionConflictError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            revision,
+            actual: task.revision,
+          });
+        }
+        return { ...next, revision: updated[0]!.revision };
+      }),
+    );
+  });
+
+  const setPaused = Effect.fn("TeamStore.setPaused")(function* (scope: TeamScope, paused: boolean) {
+    return yield* sql.withTransaction(
+      paused
+        ? sql`
+            INSERT INTO yc_event (workspace, room, id, body)
+            VALUES (${scope.workspace}, ${scope.room}, ${PAUSE_EVENT_ID}, ${PAUSE_BODY})
+            ON CONFLICT(workspace, room, id) DO NOTHING`
+        : sql`
+            DELETE FROM yc_event
+            WHERE workspace = ${scope.workspace} AND room = ${scope.room} AND id = ${PAUSE_EVENT_ID}`,
+    );
+  });
+
+  const isPaused = Effect.fn("TeamStore.isPaused")(function* (scope: TeamScope) {
+    const rows = yield* sql<{ readonly id: string }>`
+      SELECT id FROM yc_event
+      WHERE workspace = ${scope.workspace} AND room = ${scope.room} AND id = ${PAUSE_EVENT_ID}`;
+    return rows.length > 0;
+  });
+
+  const readDeliveries = Effect.fn("TeamStore.readDeliveries")(function* (scope: TeamScope) {
+    const rows = yield* sql<{
+      readonly msg: string;
+      readonly member: string;
+      readonly attempt: number;
+      readonly command: string;
+      readonly state: string;
+      readonly run: string | null;
+    }>`
+      SELECT msg, member, attempt, command, state, run FROM yc_delivery
+      WHERE workspace = ${scope.workspace} AND room = ${scope.room}
+      ORDER BY msg, member, attempt`;
+    return yield* Effect.forEach(
+      rows,
+      (row) =>
+        Effect.gen(function* () {
+          const key: Attempt = {
+            workspace: scope.workspace,
+            room: scope.room,
+            message: row.msg,
+            member: row.member,
+            attempt: row.attempt,
+            revision: 0,
+          };
+          const ticket = yield* readTicket(key, row.command);
+          return {
+            key,
+            command: row.command,
+            state: row.state as DeliveryState,
+            run: row.run,
+            input: ticket.input,
+          };
+        }),
+      { discard: false },
+    );
+  });
+
   return TeamStore.of({
     decide,
     post,
@@ -1226,6 +1432,12 @@ const make = Effect.gen(function* () {
     failTask,
     reviewTask,
     claimTaskAndReserve,
+    stopTask,
+    readTask,
+    reassignTask,
+    setPaused,
+    isPaused,
+    readDeliveries,
   });
 });
 

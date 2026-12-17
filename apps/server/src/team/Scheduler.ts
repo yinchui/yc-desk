@@ -353,6 +353,14 @@ const make = Effect.gen(function* () {
     request: DispatchRequest,
     tasks: readonly TeamStore.TaskRecord[],
   ) {
+    // B11 pause: while the room is paused no queued task may be claimed; queued stays queued.
+    if (yield* store.isPaused(request.scope)) {
+      return {
+        started: [],
+        queued: tasks.filter((task) => task.state === "queued").map((task) => task.id),
+        blocked: [],
+      };
+    }
     const wholeMachine = yield* runtime.wholeMachineSlots();
     const isolation = yield* runtime.isolationEnforced();
     // Remaining capacity: the machine total minus tasks already holding a slot (workspace-wide).
