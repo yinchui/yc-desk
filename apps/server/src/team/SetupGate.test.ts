@@ -25,8 +25,17 @@ const YC_TABLES = [
   "yc_task",
   "yc_workspace",
 ];
+const ALL_YC_TABLES = [
+  "yc_binding",
+  "yc_delivery",
+  "yc_event",
+  "yc_relay",
+  "yc_request",
+  "yc_task",
+  "yc_workspace",
+];
 
-it.effect("A4 迁移在空库建出六表与重放索引", () =>
+it.effect("A4 迁移在空库建出团队表与重放索引", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     yield* runMigrations();
@@ -34,7 +43,7 @@ it.effect("A4 迁移在空库建出六表与重放索引", () =>
       SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'yc_%' ORDER BY name`;
     assert.deepEqual(
       tables.map((row) => row.name),
-      YC_TABLES,
+      ALL_YC_TABLES,
     );
     const indexes = yield* sql<{ readonly name: string }>`
       SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'yc_replay'`;
