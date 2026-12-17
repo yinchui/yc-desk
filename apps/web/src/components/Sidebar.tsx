@@ -4,6 +4,7 @@ import { m } from "../i18n/messages";
 import { useSearchQueryHistoryStore } from "../searchQueryHistoryStore";
 import { attachSidebarTree } from "../lib/sidebarTree";
 import { type EnvironmentId, type ScopedProjectRef } from "@t3tools/contracts";
+import { isDeskContainer, teamWorkspaceKey, useTeamWorkspaceStore } from "./team/SetupView";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import {
   dropThreadContext,
@@ -966,6 +967,26 @@ function readRouteThreadKey(router: AnyRouter): string | null {
   return ref === null ? null : scopedThreadKey(ref);
 }
 
+// YC Desk entries for a project folder: only the recognized local container with a
+// workspace record gets them; an untouched project's menu stays exactly as before.
+function deskProjectMenuItems(group: SidebarProjectSnapshot) {
+  if (!isDeskContainer()) return [];
+  const record =
+    useTeamWorkspaceStore.getState().workspaces[teamWorkspaceKey(group.environmentId, group.id)];
+  if (record === undefined) return [];
+  const items: Array<{ readonly id: string; readonly label: string }> = [];
+  if (record.pending !== null) {
+    items.push({ id: "desk-pending", label: m(msg("YC Desk: view pending message")) });
+  }
+  if (record.mode === "team" || record.mode === "solo") {
+    items.push({ id: "desk-reconfigure", label: m(msg("YC Desk: reconfigure team")) });
+  }
+  if (record.mode === "team") {
+    items.push({ id: "desk-solo", label: m(msg("YC Desk: switch to single-player")) });
+  }
+  return items;
+}
+
 export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReveal }) {
   const gt = useGT();
   const messages = useMessages();
@@ -1320,6 +1341,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   ]
                 : []),
               { id: "project-settings", label: gt`Project settings`, icon: "settings" },
+              ...deskProjectMenuItems(group),
             ],
             position,
             source,
@@ -1339,6 +1361,23 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             return;
           case "project-settings":
             openProjectSettings(group);
+            return;
+          case "desk-reconfigure":
+          case "desk-pending":
+            useTeamWorkspaceStore
+              .getState()
+              .openSetup(teamWorkspaceKey(group.environmentId, group.id));
+            return;
+          case "desk-solo":
+            useTeamWorkspaceStore
+              .getState()
+              .adoptMode(
+                teamWorkspaceKey(group.environmentId, group.id),
+                "solo",
+                useTeamWorkspaceStore.getState().workspaces[
+                  teamWorkspaceKey(group.environmentId, group.id)
+                ]?.revision ?? 0,
+              );
             return;
         }
       })();

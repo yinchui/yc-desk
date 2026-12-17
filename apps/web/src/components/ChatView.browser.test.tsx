@@ -1,6 +1,11 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { ORCHESTRATION_V2_WS_METHODS, ThreadId, WS_METHODS } from "@t3tools/contracts";
+import {
+  ORCHESTRATION_V2_WS_METHODS,
+  ThreadId,
+  WS_METHODS,
+  type DeskCommand,
+} from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
@@ -20,6 +25,7 @@ import { getRouter } from "~/router";
 import { buildAskAboutPullRequestHandoff } from "~/components/pullRequest/pullRequestDetail.logic";
 import { writeHandoffToComposer } from "~/components/pullRequest/usePullRequestActions";
 import { openThreadPopout, threadPopoutWindow } from "~/threadPopoutStore";
+import { __resetTeamWorkspacesForTests } from "~/components/team/SetupView";
 import {
   ENVIRONMENT_ID,
   PROJECT_ID,
@@ -933,4 +939,214 @@ it("a delegated thread names its source by the environment's current name in bot
   await expect
     .element(page.getByText(/^From /), { timeout: 5_000 })
     .toHaveTextContent("From Render scenarios");
+});
+
+/** The recognized local YC Desk container: the desktop bridge with YC Desk branding. */
+function installDeskContainer(): Disposable {
+  return stubGlobal("desktopBridge", {
+    getLocalEnvironmentEnabled: () => true,
+    getLocalEnvironmentBootstraps: () => [],
+    getLocalEnvironmentBearerToken: () => Promise.resolve("desktop-bearer-token"),
+    getWindowZoomFactor: () => 1,
+    onQuitShortcut: () => () => {},
+    onMenuAction: () => () => {},
+    getAppBranding: () => ({
+      baseName: "YC Desk",
+      stageLabel: "Beta",
+      displayName: "YC Desk (Beta)",
+    }),
+  });
+}
+
+/** Answers desk commands with receipts and records each command, until disposed. */
+function answerDeskCommands(commands: DeskCommand[]): Disposable {
+  let revision = 0;
+  return answerRpc(WS_METHODS.deskCommand, (input: DeskCommand) => {
+    commands.push(input);
+    revision += 1;
+    return Effect.succeed({ id: input.requestId, revision });
+  });
+}
+
+async function renderDeskThread(threadName: string) {
+  __resetTeamWorkspacesForTests();
+  const stack = new AsyncDisposableStack();
+  try {
+    const thread = threadWithHistory(threadName, 1);
+    stack.use(installFakeEnvironment([thread], { acceptCommands: true }));
+    stack.use(installDeskContainer());
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+    );
+    await router.load();
+    const screen = await render(<AppRoot router={router} />, {
+      // AppRoot brings its own router.
+      router: false,
+    });
+    stack.use(screen);
+    const editor = page.getByTestId("composer-editor");
+    await expect.element(editor).toBeVisible();
+    await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+    return stack.move();
+  } catch (error) {
+    await stack.disposeAsync();
+    throw error;
+  }
+}
+
+it("C13 第二版桌面外壳与首次组队：第一条消息暂存，取消不投递，单人路径原样保留", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  await using _app = await renderDeskThread("thread-c13-cancel");
+
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await insertText("C13 cancel request");
+  await userEvent.keyboard("{Enter}");
+
+  // The setup surface offers the three entries; discussion is present but not operable
+  // (no safe read-only advisor yet), manual and skip are usable.
+  await expect.element(page.getByText("YC Desk first-time team setup")).toBeVisible();
+  const discuss = page.getByText("Discuss with a local advisor");
+  await expect.element(discuss).toBeVisible();
+  expect(discuss.element().closest("button")?.getAttribute("aria-disabled")).toBe("true");
+  await expect.element(page.getByText("Manual setup")).toBeVisible();
+  await expect.element(page.getByText("Skip and stay single-player")).toBeVisible();
+
+  // Nothing was delivered: no orchestration dispatch, no desk command.
+  expect(dispatchedCommands().filter((command) => command.type !== "thread.visit")).toEqual([]);
+
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect.element(page.getByText("YC Desk first-time team setup")).not.toBeInTheDocument();
+  // The parked message stayed local; the composer was cleared and nothing was sent.
+  await expect.element(page.getByTestId("composer-editor")).toHaveTextContent("");
+  expect(dispatchedCommands().filter((command) => command.type !== "thread.visit")).toEqual([]);
+  expect(deskCommands).toEqual([]);
+});
+
+it("C13 第二版桌面外壳与首次组队：确认提交 roster 且仅投递一次原始请求", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  const deskSubscribes: unknown[] = [];
+  using _events = answerRpc(WS_METHODS.deskSubscribe, (input) => {
+    deskSubscribes.push(input);
+    return Stream.succeed({
+      projectId: PROJECT_ID,
+      room: "main",
+      seq: 1,
+      id: "delivery-1",
+      kind: "delivery",
+      body: {
+        type: "delivery",
+        text: "C13 confirm request",
+        projectId: PROJECT_ID,
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        createdBy: "user",
+        creationSource: "web",
+      },
+    });
+  });
+  await using _app = await renderDeskThread("thread-c13-confirm");
+
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await insertText("C13 confirm request");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText("YC Desk first-time team setup")).toBeVisible();
+
+  await page.getByText("Manual setup").click();
+  await page.getByRole("button", { name: "Add member" }).click();
+  await userEvent.type(page.getByLabelText("Name"), "Checker");
+  await userEvent.type(page.getByLabelText("Role"), "reviewer");
+  await userEvent.type(page.getByLabelText("Prompt"), "check units");
+  await page.getByRole("button", { name: "Confirm team" }).click();
+
+  // choose(confirm, roster) then the parked request as one desk post.
+  await vi.waitFor(() =>
+    expect(deskCommands).toContainEqual(
+      expect.objectContaining({
+        action: "choose",
+        body: expect.objectContaining({
+          choice: "confirm",
+          roster: expect.objectContaining({
+            leader: null,
+            members: [
+              expect.objectContaining({
+                name: "Checker",
+                role: "reviewer",
+                prompt: "check units",
+                instance: "codex",
+                model: "gpt-5.4",
+                level: 0,
+              }),
+            ],
+          }),
+        }),
+      }),
+    ),
+  );
+  await vi.waitFor(() =>
+    expect(deskCommands).toContainEqual(
+      expect.objectContaining({
+        action: "post",
+        body: expect.objectContaining({ text: "C13 confirm request", to: [], auto: true }),
+      }),
+    ),
+  );
+  // Exactly one delivery post carried the original request.
+  expect(
+    deskCommands.filter(
+      (command) =>
+        command.action === "post" &&
+        typeof command.body === "object" &&
+        command.body !== null &&
+        !Array.isArray(command.body) &&
+        (command.body as Record<string, unknown>).text === "C13 confirm request",
+    ),
+  ).toHaveLength(1);
+
+  // The team shell shows the desk event stream and the confirmed member panel.
+  await expect.element(page.getByText("Team conversation").first()).toBeVisible();
+  await vi.waitFor(() => expect(deskSubscribes).toHaveLength(1));
+  await expect.element(page.getByText("C13 confirm request")).toBeVisible();
+  await expect.element(page.getByText("Checker")).toBeVisible();
+});
+
+it("C13 第二版桌面外壳与首次组队：跳过后保存单人模式并走原单人投递路径", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  await using _app = await renderDeskThread("thread-c13-skip");
+
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await insertText("C13 skip request");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText("YC Desk first-time team setup")).toBeVisible();
+
+  await page.getByText("Skip and stay single-player").click();
+
+  await vi.waitFor(() =>
+    expect(deskCommands).toContainEqual(
+      expect.objectContaining({
+        action: "choose",
+        body: expect.objectContaining({ choice: "skip" }),
+      }),
+    ),
+  );
+  // The single-player path delivers the parked message (no desk post at all).
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        text: expect.stringContaining("C13 skip request"),
+      }),
+    ),
+  );
+  expect(deskCommands.some((command) => command.action === "post")).toBe(false);
+  await expect.element(page.getByText("YC Desk first-time team setup")).not.toBeInTheDocument();
+  await expect.element(page.getByText("C13 skip request")).toBeVisible();
 });

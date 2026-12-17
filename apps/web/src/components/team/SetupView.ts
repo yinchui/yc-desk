@@ -1,0 +1,359 @@
+import type { Roster, ServerProvider, ServerProviderModel } from "@t3tools/contracts";
+import { useSyncExternalStore } from "react";
+import { create } from "zustand";
+import { randomUUID } from "~/lib/utils";
+
+/** C13: the view an unconfigured/editing workspace shows, and the two confirmed modes. */
+export function setupView(mode: string, editing: boolean) {
+  return editing || (mode !== "solo" && mode !== "team") ? "setup" : mode;
+}
+
+// Local YC Desk container detection
+
+// The desktop preload injects `desktopBridge` before web code runs, and only the YC Desk
+// desktop app brands itself this way. The bridge object is the cache key, so a test that
+// swaps the bridge re-detects, and the app reads the sync IPC once per bridge lifetime.
+const deskContainerByBridge = new WeakMap<object, boolean>();
+
+/** True only inside the recognized YC Desk desktop container. */
+export function isDeskContainer(): boolean {
+  if (typeof window === "undefined") return false;
+  const bridge = window.desktopBridge;
+  if (bridge === undefined) return false;
+  const cached = deskContainerByBridge.get(bridge);
+  if (cached !== undefined) return cached;
+  const branding = bridge.getAppBranding?.();
+  const value = branding?.baseName === "YC Desk";
+  deskContainerByBridge.set(bridge, value);
+  return value;
+}
+
+const subscribeNever = () => () => {};
+
+export function useDeskContainer(): boolean {
+  return useSyncExternalStore(subscribeNever, isDeskContainer, () => false);
+}
+
+// Local provider candidates (mirrors apps/server/src/team/LocalProvider.ts)
+
+/** Drivers that run a local CLI on this machine; remote/proxy/mock drivers never admit a member. */
+export const DESK_LOCAL_CLI_DRIVERS: ReadonlySet<string> = new Set([
+  "antigravity",
+  "claudeAgent",
+  "codex",
+  "cursor",
+  "fx",
+  "kiro",
+  "muse",
+  "opencode",
+  "pi",
+]);
+
+export type DeskCandidateAvailability = "unavailable" | "login" | "unknown" | "ready";
+
+/** Why a candidate is not ready; the UI maps each kind to translated copy. */
+export type DeskCandidateDiagnostic =
+  | "not-installed"
+  | "disabled"
+  | "unavailable"
+  | "login"
+  | "unknown";
+
+export type DeskCandidate = {
+  readonly instanceId: string;
+  /** Absent for providers that publish no display name. */
+  readonly name: string | undefined;
+  readonly models: ReadonlyArray<ServerProviderModel>;
+  readonly availability: DeskCandidateAvailability;
+  readonly diagnostic: DeskCandidateDiagnostic | null;
+};
+
+/** Reads already-fetched provider state; never probes or consumes model quota. */
+export function deskCandidateAvailability(
+  provider: Pick<ServerProvider, "driver" | "installed" | "enabled" | "status" | "auth">,
+): DeskCandidateAvailability {
+  if (
+    !DESK_LOCAL_CLI_DRIVERS.has(provider.driver) ||
+    !provider.installed ||
+    !provider.enabled ||
+    provider.status === "error" ||
+    provider.status === "disabled"
+  ) {
+    return "unavailable";
+  }
+  if (provider.auth.status === "unauthenticated") return "login";
+  return provider.auth.status === "authenticated" && provider.status === "ready"
+    ? "ready"
+    : "unknown";
+}
+
+const deskCandidateDiagnostic = (
+  provider: Pick<ServerProvider, "installed" | "enabled">,
+  availability: DeskCandidateAvailability,
+): DeskCandidateDiagnostic | null => {
+  switch (availability) {
+    case "ready":
+      return null;
+    case "login":
+      return "login";
+    case "unavailable":
+      if (!provider.installed) return "not-installed";
+      if (!provider.enabled) return "disabled";
+      return "unavailable";
+    case "unknown":
+      return "unknown";
+  }
+};
+
+export function projectDeskCandidates(
+  providers: ReadonlyArray<ServerProvider>,
+): ReadonlyArray<DeskCandidate> {
+  return providers
+    .filter((provider) => DESK_LOCAL_CLI_DRIVERS.has(provider.driver))
+    .map((provider) => {
+      const availability = deskCandidateAvailability(provider);
+      return {
+        instanceId: provider.instanceId,
+        name: provider.displayName,
+        models: provider.models,
+        availability,
+        diagnostic: deskCandidateDiagnostic(provider, availability),
+      };
+    });
+}
+
+export type DeskEffortOption = { readonly id: string; readonly label: string };
+
+/**
+ * The reasoning-effort choices a model advertises (the agent's own reasoning control, or a
+ * capability descriptor named effort/reasoningEffort). Empty when the model has no such control.
+ */
+export function modelEffortOptions(model: ServerProviderModel): ReadonlyArray<DeskEffortOption> {
+  const descriptors = model.capabilities?.optionDescriptors ?? [];
+  const effort = descriptors.find(
+    (descriptor) =>
+      descriptor.type === "select" &&
+      (descriptor.role === "reasoning" ||
+        descriptor.id === "reasoningEffort" ||
+        descriptor.id === "effort"),
+  );
+  return effort?.type === "select" ? effort.options : [];
+}
+
+// Roster draft validation (mirrors DeskTeam.validRoster against live readiness)
+
+export type DeskRosterDraftMember = {
+  readonly id: string;
+  readonly name: string;
+  readonly role: string;
+  readonly prompt: string;
+  readonly instance: string;
+  readonly model: string;
+  readonly effort: string;
+  readonly tools: ReadonlyArray<string>;
+  readonly level: number;
+};
+
+export type DeskRosterDraft = {
+  readonly members: ReadonlyArray<DeskRosterDraftMember>;
+  readonly leader: string | null;
+};
+
+/** Why a draft cannot confirm; the UI maps each kind to translated copy. */
+export type RosterDraftProblem =
+  | "empty"
+  | "duplicate-ids"
+  | "leader-not-member"
+  | "missing-fields"
+  | "agent-not-ready"
+  | "level-out-of-range";
+
+/** The problem that blocks confirm, or null when the draft is a valid roster. */
+export function rosterDraftProblem(
+  draft: DeskRosterDraft,
+  readyInstances: ReadonlySet<string>,
+): RosterDraftProblem | null {
+  const ids = new Set(draft.members.map((member) => member.id));
+  if (ids.size === 0) return "empty";
+  if (ids.size !== draft.members.length) return "duplicate-ids";
+  if (draft.leader !== null && !ids.has(draft.leader)) {
+    return "leader-not-member";
+  }
+  const missing = draft.members.find((candidate) =>
+    [candidate.id, candidate.name, candidate.role, candidate.model, candidate.prompt].some(
+      (text) => text.trim() === "",
+    ),
+  );
+  if (missing !== undefined) return "missing-fields";
+  const notReady = draft.members.find((candidate) => !readyInstances.has(candidate.instance));
+  if (notReady !== undefined) return "agent-not-ready";
+  const badLevel = draft.members.find(
+    (candidate) => !Number.isInteger(candidate.level) || candidate.level < 0 || candidate.level > 4,
+  );
+  if (badLevel !== undefined) return "level-out-of-range";
+  return null;
+}
+
+/** Builds the wire roster from a validated draft; empty effort and tool entries are dropped. */
+export function rosterFromDraft(draft: DeskRosterDraft): Roster {
+  return {
+    members: draft.members.map((member) => ({
+      id: member.id.trim(),
+      name: member.name.trim(),
+      role: member.role.trim(),
+      prompt: member.prompt.trim(),
+      instance: member.instance,
+      model: member.model,
+      ...(member.effort.trim() === "" ? {} : { effort: member.effort.trim() }),
+      tools: member.tools.filter((tool) => tool.trim() !== "").map((tool) => tool.trim()),
+      level: member.level,
+    })),
+    leader: draft.leader,
+  };
+}
+
+// Per-workspace team state (in memory; the server stays authoritative)
+
+/** The workspace key is the local environment id combined with the project id (C12 contract). */
+export function teamWorkspaceKey(environmentId: string, projectId: string): string {
+  return `${environmentId}:${projectId}`;
+}
+
+export type TeamWorkspaceMode = "new" | "solo" | "team";
+
+export type PendingOriginalMessage = {
+  /** The first user request, preserved until the user confirms or skips setup. */
+  readonly prompt: string;
+  /** Stable id so the delivery desk post is idempotent and never delivered twice. */
+  readonly requestId: string;
+};
+
+export type TeamWorkspaceRecord = {
+  readonly mode: TeamWorkspaceMode;
+  /** The last desk receipt revision; choose/draft carry it for optimistic concurrency. */
+  readonly revision: number;
+  readonly roster: Roster | null;
+  readonly pending: PendingOriginalMessage | null;
+  readonly setupOpen: boolean;
+};
+
+type TeamWorkspaceStore = {
+  readonly workspaces: Readonly<Record<string, TeamWorkspaceRecord>>;
+  parkMessage: (workspace: string, prompt: string, requestId: string) => void;
+  openSetup: (workspace: string) => void;
+  closeSetup: (workspace: string) => void;
+  adoptMode: (workspace: string, mode: TeamWorkspaceMode, revision: number) => void;
+  saveRoster: (workspace: string, roster: Roster, revision: number) => void;
+  clearPending: (workspace: string) => void;
+};
+
+const EMPTY_TEAM_WORKSPACES: Readonly<Record<string, TeamWorkspaceRecord>> = {};
+
+export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
+  workspaces: EMPTY_TEAM_WORKSPACES,
+  parkMessage: (workspace, prompt, requestId) =>
+    set((state) => ({
+      workspaces: {
+        ...state.workspaces,
+        [workspace]: {
+          mode: "new",
+          revision: 0,
+          roster: null,
+          pending: { prompt, requestId },
+          setupOpen: true,
+        },
+      },
+    })),
+  openSetup: (workspace) =>
+    set((state) => {
+      const current = state.workspaces[workspace];
+      return {
+        workspaces: {
+          ...state.workspaces,
+          [workspace]: {
+            mode: current?.mode ?? "new",
+            revision: current?.revision ?? 0,
+            roster: current?.roster ?? null,
+            pending: current?.pending ?? null,
+            setupOpen: true,
+          },
+        },
+      };
+    }),
+  closeSetup: (workspace) =>
+    set((state) => {
+      const current = state.workspaces[workspace];
+      if (current === undefined) return state;
+      return {
+        workspaces: { ...state.workspaces, [workspace]: { ...current, setupOpen: false } },
+      };
+    }),
+  adoptMode: (workspace, mode, revision) =>
+    set((state) => {
+      const current = state.workspaces[workspace];
+      return {
+        workspaces: {
+          ...state.workspaces,
+          [workspace]: {
+            mode,
+            revision,
+            roster: current?.roster ?? null,
+            pending: current?.pending ?? null,
+            setupOpen: false,
+          },
+        },
+      };
+    }),
+  saveRoster: (workspace, roster, revision) =>
+    set((state) => {
+      const current = state.workspaces[workspace];
+      return {
+        workspaces: {
+          ...state.workspaces,
+          [workspace]: {
+            mode: current?.mode ?? "new",
+            revision,
+            roster,
+            pending: current?.pending ?? null,
+            setupOpen: current?.setupOpen ?? false,
+          },
+        },
+      };
+    }),
+  clearPending: (workspace) =>
+    set((state) => {
+      const current = state.workspaces[workspace];
+      if (current === undefined) return state;
+      return {
+        workspaces: { ...state.workspaces, [workspace]: { ...current, pending: null } },
+      };
+    }),
+}));
+
+export function useTeamWorkspace(
+  environmentId: string | null,
+  projectId: string | null,
+): TeamWorkspaceRecord | undefined {
+  return useTeamWorkspaceStore((state) =>
+    environmentId === null || projectId === null
+      ? undefined
+      : state.workspaces[teamWorkspaceKey(environmentId, projectId)],
+  );
+}
+
+export function newDeskRequestId(): string {
+  return `desk:${randomUUID()}`;
+}
+
+/** C13 has one room per project; later tasks add named rooms. */
+export const DESK_DEFAULT_ROOM = "main";
+
+/** A desk command run as the team surface sees it: the receipt revision, or the server's error. */
+export type DeskCommandOutcome =
+  | { readonly ok: true; readonly revision: number }
+  | { readonly ok: false; readonly message: string };
+
+/** Test-only: drops every in-memory workspace record between renders. */
+export function __resetTeamWorkspacesForTests(): void {
+  useTeamWorkspaceStore.setState({ workspaces: EMPTY_TEAM_WORKSPACES });
+}

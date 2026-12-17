@@ -88,6 +88,20 @@ import { threadCanStartHandoff } from "@t3tools/client-runtime/state/peerLinks";
 import { canMoveThreadWorkspaceAtom } from "../state/threadWorkspace";
 import { MissingWorkspaceWarning } from "./chat/ThreadWorkspaceDialog";
 import { ChatBannerLane } from "./chat/ChatBannerLane";
+import * as Cause from "effect/Cause";
+import TeamSetup from "./team/TeamSetup";
+import TeamShell from "./team/TeamShell";
+import {
+  DESK_DEFAULT_ROOM,
+  newDeskRequestId,
+  projectDeskCandidates,
+  teamWorkspaceKey,
+  useDeskContainer,
+  useTeamWorkspace,
+  useTeamWorkspaceStore,
+  type DeskCommandOutcome,
+  type PendingOriginalMessage,
+} from "./team/SetupView";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
@@ -100,11 +114,15 @@ import {
   type AssistantCitation,
   type ResponseContextRecord,
   type ChatFileAttachment,
+  type DeskCommand,
+  type DeskPostBody,
   type EnvironmentId,
   type MessageId,
   type ModelSelection,
   type PreviewAnnotationPayload,
   ProviderInstanceId,
+  ProjectId,
+  type Roster,
   type ServerProvider,
   type OrchestrationV2ProjectedTurnItem,
   type ScopedThreadRef,
@@ -3571,7 +3589,179 @@ export default function ChatView(props: ChatViewProps) {
     });
   };
   const onWorktreeSetupWorkLocallyStable = useStableCallback(onWorktreeSetupWorkLocally);
-  const onComposerSendStable = useStableCallback(onSend);
+
+  // YC Desk: the team surface exists only inside the recognized local container, and only
+  // once a project exists; single-player keeps the original components and send path.
+  const deskContainer = useDeskContainer();
+  const teamWorkspace = useTeamWorkspace(
+    deskContainer ? environmentId : null,
+    deskContainer ? (activeProject?.id ?? null) : null,
+  );
+  const runDeskCommand = useAtomCommand(serverEnvironment.deskCommand, {
+    label: "YC Desk command",
+    reportFailure: false,
+  });
+  const deskCommandErrorText = (error: unknown) => {
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "message" in error &&
+      typeof (error as { readonly message?: unknown }).message === "string"
+    ) {
+      return (error as { readonly message: string }).message;
+    }
+    return gt`The team command did not complete.`;
+  };
+  const deskCommandOutcome = useStableCallback(
+    async (input: DeskCommand): Promise<DeskCommandOutcome> => {
+      const result = await runDeskCommand({ environmentId, input });
+      if (AsyncResult.isSuccess(result)) return { ok: true, revision: result.value.revision };
+      return { ok: false, message: deskCommandErrorText(Cause.squash(result.cause)) };
+    },
+  );
+  const deskRevisionOf = (projectId: ProjectId) =>
+    useTeamWorkspaceStore.getState().workspaces[teamWorkspaceKey(environmentId, projectId)]
+      ?.revision ?? 0;
+  const deskChoose = useStableCallback(
+    async (
+      choiceInput:
+        | { readonly choice: "confirm"; readonly roster: Roster }
+        | { readonly choice: "skip" },
+    ): Promise<DeskCommandOutcome> => {
+      if (activeProject === null) {
+        return { ok: false, message: gt`The team command did not complete.` };
+      }
+      return deskCommandOutcome({
+        projectId: activeProject.id,
+        room: DESK_DEFAULT_ROOM,
+        requestId: newDeskRequestId(),
+        revision: deskRevisionOf(activeProject.id),
+        action: "choose",
+        body:
+          choiceInput.choice === "confirm"
+            ? { choice: "confirm", roster: choiceInput.roster }
+            : { choice: "skip" },
+      });
+    },
+  );
+  const deskSaveDraft = useStableCallback(async (draft: string): Promise<DeskCommandOutcome> => {
+    if (activeProject === null) {
+      return { ok: false, message: gt`The team command did not complete.` };
+    }
+    const candidates = projectDeskCandidates(providerStatuses as ServerProvider[]);
+    return deskCommandOutcome({
+      projectId: activeProject.id,
+      room: DESK_DEFAULT_ROOM,
+      requestId: newDeskRequestId(),
+      revision: deskRevisionOf(activeProject.id),
+      action: "draft",
+      body: {
+        targets: teamWorkspace?.pending?.prompt === undefined ? [] : [teamWorkspace.pending.prompt],
+        candidates: candidates.map((candidate) => candidate.instanceId),
+        draft,
+        discuss: false,
+      },
+    });
+  });
+  const deskPost = useStableCallback(async (body: DeskPostBody): Promise<DeskCommandOutcome> => {
+    if (activeProject === null) {
+      return { ok: false, message: gt`The team command did not complete.` };
+    }
+    return deskCommandOutcome({
+      projectId: activeProject.id,
+      room: DESK_DEFAULT_ROOM,
+      requestId: newDeskRequestId(),
+      revision: deskRevisionOf(activeProject.id),
+      action: "post",
+      body: {
+        text: body.text,
+        to: body.to,
+        auto: body.auto,
+        ...(body.replyTo === undefined ? {} : { replyTo: body.replyTo }),
+        ...(body.modelSelection === undefined ? {} : { modelSelection: body.modelSelection }),
+        ...(body.tasks === undefined ? {} : { tasks: body.tasks }),
+      },
+    });
+  });
+  const deliverParkedToTeam = useStableCallback(
+    (pending: PendingOriginalMessage, projectId: ProjectId) => {
+      // The parked request id keeps the delivery idempotent: delivered exactly once.
+      void deskCommandOutcome({
+        projectId,
+        room: DESK_DEFAULT_ROOM,
+        requestId: pending.requestId,
+        revision: deskRevisionOf(projectId),
+        action: "post",
+        body: { text: pending.prompt, to: [], auto: true },
+      }).then((outcome) => {
+        if (outcome.ok) {
+          useTeamWorkspaceStore.getState().clearPending(teamWorkspaceKey(environmentId, projectId));
+        }
+      });
+    },
+  );
+  const deliverParkedSolo = useStableCallback((prompt: string) => {
+    const handle = composerRef.current;
+    if (handle === null) {
+      // Without the composer handle, put the prompt back into the draft instead of losing it.
+      setComposerDraftPrompt(composerDraftTarget, prompt);
+      return;
+    }
+    void onSend(undefined, "auto", "foreground", undefined, {
+      prompt,
+      sendContext: handle.getSendContext(),
+    });
+  });
+  const handleTeamConfirmed = useStableCallback((roster: Roster, revision: number) => {
+    if (activeProject === null) return;
+    const workspace = teamWorkspaceKey(environmentId, activeProject.id);
+    const state = useTeamWorkspaceStore.getState();
+    state.saveRoster(workspace, roster, revision);
+    state.adoptMode(workspace, "team", revision);
+    const pending = state.workspaces[workspace]?.pending ?? null;
+    if (pending !== null) deliverParkedToTeam(pending, activeProject.id);
+  });
+  const handleTeamSkipped = useStableCallback((revision: number) => {
+    if (activeProject === null) return;
+    const workspace = teamWorkspaceKey(environmentId, activeProject.id);
+    const state = useTeamWorkspaceStore.getState();
+    const pending = state.workspaces[workspace]?.pending ?? null;
+    state.adoptMode(workspace, "solo", revision);
+    if (pending !== null) {
+      state.clearPending(workspace);
+      deliverParkedSolo(pending.prompt);
+    }
+  });
+  const onComposerSendStable = useStableCallback((...args: Parameters<typeof onSend>) => {
+    if (
+      deskContainer &&
+      activeProject !== null &&
+      (teamWorkspace === undefined ||
+        (teamWorkspace.mode !== "solo" && teamWorkspace.mode !== "team"))
+    ) {
+      const [, , , directAnnotation, detachedOverride] = args;
+      if (directAnnotation === undefined) {
+        const prompt = detachedOverride ? detachedOverride.prompt : promptRef.current;
+        if (prompt.trim() !== "") {
+          useTeamWorkspaceStore
+            .getState()
+            .parkMessage(
+              teamWorkspaceKey(environmentId, activeProject.id),
+              prompt,
+              newDeskRequestId(),
+            );
+          // Mirror the usage-limits command: park the message, then clear the composer.
+          setComposerDraftPrompt(composerDraftTarget, "");
+          if (currentRouteThreadKeyRef.current === routeThreadKey) {
+            promptRef.current = "";
+            composerRef.current?.resetCursorState();
+          }
+          return;
+        }
+      }
+    }
+    return onSend(...args);
+  });
   const sendPreviewAnnotation = (
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
@@ -3985,6 +4175,56 @@ export default function ChatView(props: ChatViewProps) {
     worktreePath: detailsWorktreePath,
   } = activeThread;
   const detailsTaskList = embedded ? null : findLatestTaskList(serverProjection);
+
+  const deskCandidates = deskContainer
+    ? projectDeskCandidates(providerStatuses as ServerProvider[])
+    : [];
+  const deskSurface = (() => {
+    if (!deskContainer || activeProject === null || teamWorkspace === undefined) {
+      return null;
+    }
+    const workspaceKey = teamWorkspaceKey(environmentId, activeProject.id);
+    const record = teamWorkspace;
+    const projectId = activeProject.id;
+    const projectTitle = activeProject.title;
+    if (record.setupOpen) {
+      return (
+        <TeamSetup
+          environmentId={environmentId}
+          projectId={projectId}
+          projectTitle={projectTitle}
+          room={DESK_DEFAULT_ROOM}
+          pendingPrompt={record.pending?.prompt ?? null}
+          candidates={deskCandidates}
+          loading={serverConfig === null}
+          choose={deskChoose}
+          saveDraft={deskSaveDraft}
+          onConfirmed={handleTeamConfirmed}
+          onSkipped={handleTeamSkipped}
+          onCancel={() => useTeamWorkspaceStore.getState().closeSetup(workspaceKey)}
+        />
+      );
+    }
+    if (record.mode === "team" && record.roster !== null) {
+      return (
+        <TeamShell
+          environmentId={environmentId}
+          projectId={projectId}
+          projectTitle={projectTitle}
+          room={DESK_DEFAULT_ROOM}
+          roster={record.roster}
+          candidates={deskCandidates}
+          deskEventsAtom={serverEnvironment.deskEvents}
+          deskPost={deskPost}
+          onSwitchSolo={() =>
+            useTeamWorkspaceStore.getState().adoptMode(workspaceKey, "solo", record.revision)
+          }
+          onReconfigure={() => useTeamWorkspaceStore.getState().openSetup(workspaceKey)}
+        />
+      );
+    }
+    return null;
+  })();
 
   const content = (
     <div
@@ -4798,6 +5038,7 @@ export default function ChatView(props: ChatViewProps) {
         threadKey={routeThreadKey}
         onAttachFile={canAttachPreviewFile ? onAttachPreviewFile : undefined}
       />
+      {deskSurface}
     </div>
   );
   return (

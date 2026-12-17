@@ -1,0 +1,617 @@
+import {
+  ArrowLeftIcon,
+  CircleAlertIcon,
+  CircleCheckIcon,
+  PlusIcon,
+  TrashIcon,
+  TriangleAlertIcon,
+} from "lucide-react";
+import { useState } from "react";
+import { T, useGT } from "gt-react";
+
+import type { EnvironmentId, ProjectId, Roster } from "@t3tools/contracts";
+import { Button } from "~/components/ui/button";
+import { Input } from "~/components/ui/input";
+import { Label } from "~/components/ui/label";
+import {
+  Select,
+  SelectItem,
+  SelectPopup,
+  SelectTrigger,
+  SelectValue,
+} from "~/components/ui/select";
+import { Textarea } from "~/components/ui/textarea";
+
+import {
+  modelEffortOptions,
+  newDeskRequestId,
+  rosterDraftProblem,
+  rosterFromDraft,
+  type DeskCandidate,
+  type DeskCandidateAvailability,
+  type DeskCandidateDiagnostic,
+  type DeskCommandOutcome,
+  type DeskRosterDraft,
+  type DeskRosterDraftMember,
+  type RosterDraftProblem,
+} from "./SetupView";
+
+export type TeamSetupProps = {
+  readonly environmentId: EnvironmentId;
+  readonly projectId: ProjectId;
+  readonly projectTitle: string | null;
+  readonly room: string;
+  /** The pending original request, held until the user confirms or skips. */
+  readonly pendingPrompt: string | null;
+  /** Candidates projected from this machine's local providers; never hard-coded. */
+  readonly candidates: ReadonlyArray<DeskCandidate>;
+  /** True while the environment config (and therefore the candidate list) is still loading. */
+  readonly loading: boolean;
+  readonly choose: (
+    input: { readonly choice: "confirm"; readonly roster: Roster } | { readonly choice: "skip" },
+  ) => Promise<DeskCommandOutcome>;
+  /** Persists the working roster draft through the C12 draft action; no delivery. */
+  readonly saveDraft: (draft: string) => Promise<DeskCommandOutcome>;
+  readonly onConfirmed: (roster: Roster, revision: number) => void;
+  /** Called with the receipt revision once the skip choice was saved. */
+  readonly onSkipped: (revision: number) => void;
+  /** Cancel keeps the workspace unconfigured; the pending message is not delivered. */
+  readonly onCancel: () => void;
+};
+
+function availabilityIcon(availability: DeskCandidateAvailability) {
+  switch (availability) {
+    case "ready":
+      return <CircleCheckIcon className="size-3.5" aria-hidden="true" />;
+    case "login":
+    case "unknown":
+      return <CircleAlertIcon className="size-3.5" aria-hidden="true" />;
+    case "unavailable":
+      return <TriangleAlertIcon className="size-3.5" aria-hidden="true" />;
+  }
+}
+
+function availabilityLabel(availability: DeskCandidateAvailability) {
+  switch (availability) {
+    case "ready":
+      return <T>Available</T>;
+    case "login":
+      return <T>Login required</T>;
+    case "unavailable":
+      return <T>Unavailable</T>;
+    case "unknown":
+      return <T>Status unknown</T>;
+  }
+}
+
+function candidateDiagnosticLabel(diagnostic: DeskCandidateDiagnostic) {
+  switch (diagnostic) {
+    case "not-installed":
+      return <T>Provider CLI is not installed.</T>;
+    case "disabled":
+      return <T>Provider is disabled.</T>;
+    case "unavailable":
+      return <T>Provider is not available.</T>;
+    case "login":
+      return <T>Sign in to this provider first.</T>;
+    case "unknown":
+      return <T>Provider status is not yet known.</T>;
+  }
+}
+
+function rosterProblemLabel(problem: RosterDraftProblem | null) {
+  switch (problem) {
+    case null:
+      return null;
+    case "empty":
+      return <T>Add at least one member.</T>;
+    case "duplicate-ids":
+      return <T>Member ids must be unique.</T>;
+    case "leader-not-member":
+      return <T>The leader must be one of the members.</T>;
+    case "missing-fields":
+      return <T>Every member needs a name, role, agent, model and prompt.</T>;
+    case "agent-not-ready":
+      return <T>Every member needs a ready local agent.</T>;
+    case "level-out-of-range":
+      return <T>Every member level must be between 0 and 4.</T>;
+  }
+}
+
+function levelLabel(level: number) {
+  switch (level) {
+    case 0:
+      return <T>Level 0 · read-only</T>;
+    case 1:
+      return <T>Level 1 · approve every change</T>;
+    case 2:
+      return <T>Level 2 · approve the plan first</T>;
+    case 3:
+      return <T>Level 3 · plan and execute</T>;
+    case 4:
+      return <T>Level 4 · work until done</T>;
+    default:
+      return (
+        <>
+          <T>Level</T> {level}
+        </>
+      );
+  }
+}
+
+export default function TeamSetup(props: TeamSetupProps) {
+  const gt = useGT();
+  const [view, setView] = useState<"entries" | "manual">("entries");
+  const [members, setMembers] = useState<ReadonlyArray<DeskRosterDraftMember>>([]);
+  const [leader, setLeader] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [draftSaved, setDraftSaved] = useState(false);
+
+  const readyInstances = new Set(
+    props.candidates
+      .filter((candidate) => candidate.availability === "ready")
+      .map((candidate) => candidate.instanceId),
+  );
+  const draft: DeskRosterDraft = { members, leader };
+  const problem = rosterDraftProblem(draft, readyInstances);
+  const canConfirm = problem === null && !props.loading && !busy;
+
+  const updateMember = (index: number, patch: Partial<DeskRosterDraftMember>) =>
+    setMembers((previous) =>
+      previous.map((member, position) => (position === index ? { ...member, ...patch } : member)),
+    );
+
+  const removeMember = (index: number) => {
+    setMembers((previous) => previous.filter((_member, position) => position !== index));
+    setLeader((current) => {
+      const remaining = new Set(
+        members.filter((_m, position) => position !== index).map((m) => m.id),
+      );
+      return current !== null && !remaining.has(current) ? null : current;
+    });
+  };
+
+  const addMember = () => {
+    const first = props.candidates[0];
+    const member: DeskRosterDraftMember = {
+      id: newDeskRequestId(),
+      name: first?.name ?? "",
+      role: "",
+      prompt: "",
+      instance: first?.instanceId ?? "",
+      model: first?.models[0]?.slug ?? "",
+      effort: "",
+      tools: [],
+      level: 0,
+    };
+    setMembers((previous) => [...previous, member]);
+    setDraftSaved(false);
+  };
+
+  const confirm = async () => {
+    if (!canConfirm) return;
+    const roster = rosterFromDraft(draft);
+    setBusy(true);
+    setError(null);
+    const outcome = await props.choose({ choice: "confirm", roster });
+    setBusy(false);
+    if (outcome.ok) {
+      props.onConfirmed(roster, outcome.revision);
+    } else {
+      setError(outcome.message);
+    }
+  };
+
+  const skip = async () => {
+    if (busy || props.loading) return;
+    setBusy(true);
+    setError(null);
+    const outcome = await props.choose({ choice: "skip" });
+    setBusy(false);
+    if (outcome.ok) {
+      props.onSkipped(outcome.revision);
+    } else {
+      setError(outcome.message);
+    }
+  };
+
+  const saveDraft = async () => {
+    if (busy || props.loading) return;
+    setBusy(true);
+    setError(null);
+    setDraftSaved(false);
+    const outcome = await props.saveDraft(
+      JSON.stringify({ members, leader, project: props.projectTitle }),
+    );
+    setBusy(false);
+    if (outcome.ok) {
+      setDraftSaved(true);
+    } else {
+      setError(outcome.message);
+    }
+  };
+
+  const errorRow =
+    error === null ? null : (
+      <p role="alert" className="flex items-start gap-2 text-sm text-destructive">
+        <CircleAlertIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+        {error}
+      </p>
+    );
+
+  return (
+    <section
+      aria-label={gt`YC Desk team setup`}
+      className="absolute inset-0 z-30 overflow-y-auto bg-background scrollbar-gutter-both"
+    >
+      <div className="mx-auto flex min-h-full w-full max-w-3xl flex-col gap-6 px-6 py-10">
+        <header className="flex flex-col gap-1.5">
+          <h1 className="text-xl font-semibold text-foreground">
+            <T>YC Desk first-time team setup</T>
+          </h1>
+          <p className="text-sm text-muted-foreground">
+            <T>
+              Your first request is held while you decide how to run it. Nothing is delivered until
+              you confirm or skip.
+            </T>
+          </p>
+        </header>
+
+        {props.pendingPrompt === null ? null : (
+          <div className="rounded-xl border border-border bg-card px-4 py-3">
+            <p className="text-xs font-medium text-muted-foreground">
+              <T>Pending message</T>
+            </p>
+            <p className="mt-1 break-words text-sm text-foreground">{props.pendingPrompt}</p>
+          </div>
+        )}
+
+        {view === "entries" ? (
+          <>
+            <div
+              role="group"
+              aria-label={gt`Choose how to set up the team`}
+              className="flex flex-col gap-2"
+            >
+              <button
+                type="button"
+                aria-disabled="true"
+                className="flex cursor-not-allowed flex-col items-start gap-1 rounded-xl border border-border bg-card px-4 py-3 text-left opacity-70"
+              >
+                <span className="flex items-center gap-2 text-sm font-medium text-foreground">
+                  <CircleAlertIcon className="size-4" aria-hidden="true" />
+                  <T>Discuss with a local advisor</T>
+                </span>
+                <span className="text-sm text-muted-foreground">
+                  <T>
+                    Discussion needs a read-only local advisor thread, which is not available yet.
+                    Manual setup and skip stay available.
+                  </T>
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={props.loading}
+                onClick={() => setView("manual")}
+                className="flex flex-col items-start gap-1 rounded-xl border border-border bg-card px-4 py-3 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-64"
+              >
+                <span className="flex items-center gap-2 text-sm font-medium text-foreground">
+                  <PlusIcon className="size-4" aria-hidden="true" />
+                  <T>Manual setup</T>
+                </span>
+                <span className="text-sm text-muted-foreground">
+                  <T>Add members one by one: name, role, agent, model, tools and level.</T>
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={props.loading}
+                onClick={() => void skip()}
+                className="flex flex-col items-start gap-1 rounded-xl border border-border bg-card px-4 py-3 text-left transition-colors hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-64"
+              >
+                <span className="flex items-center gap-2 text-sm font-medium text-foreground">
+                  <ArrowLeftIcon className="size-4" aria-hidden="true" />
+                  <T>Skip and stay single-player</T>
+                </span>
+                <span className="text-sm text-muted-foreground">
+                  <T>Deliver the pending message through the regular single-player path.</T>
+                </span>
+              </button>
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <Button variant="ghost" onClick={props.onCancel} disabled={busy}>
+                <T>Cancel</T>
+              </Button>
+              {props.loading ? (
+                <p className="text-sm text-muted-foreground">
+                  <T>Loading local providers…</T>
+                </p>
+              ) : null}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="flex items-center gap-2">
+              <Button
+                variant="ghost"
+                size="icon"
+                aria-label={gt`Back to setup choices`}
+                onClick={() => setView("entries")}
+              >
+                <ArrowLeftIcon className="size-4" />
+              </Button>
+              <h2 className="text-base font-semibold text-foreground">
+                <T>Team members</T>
+              </h2>
+            </div>
+
+            {props.candidates.length === 0 ? (
+              <p className="text-sm text-muted-foreground">
+                <T>
+                  No local agents are available on this machine, so the team cannot run yet. Save a
+                  draft and finish later, or skip to single-player.
+                </T>
+              </p>
+            ) : null}
+
+            <div className="flex flex-col gap-4">
+              {members.map((member, index) => {
+                const candidate =
+                  props.candidates.find((entry) => entry.instanceId === member.instance) ?? null;
+                const model =
+                  candidate?.models.find((entry) => entry.slug === member.model) ?? null;
+                const effortOptions = model === null ? [] : modelEffortOptions(model);
+                return (
+                  <div
+                    key={member.id}
+                    className="flex flex-col gap-3 rounded-xl border border-border bg-card px-4 py-4"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-sm font-medium text-foreground">
+                        <T>Member</T>
+                      </p>
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={gt`Remove member`}
+                        onClick={() => removeMember(index)}
+                      >
+                        <TrashIcon className="size-4" />
+                      </Button>
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="flex flex-col gap-1.5">
+                        <Label htmlFor={`${member.id}-name`}>
+                          <T>Name</T>
+                        </Label>
+                        <Input
+                          id={`${member.id}-name`}
+                          value={member.name}
+                          onChange={(event) => updateMember(index, { name: event.target.value })}
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1.5">
+                        <Label htmlFor={`${member.id}-role`}>
+                          <T>Role</T>
+                        </Label>
+                        <Input
+                          id={`${member.id}-role`}
+                          value={member.role}
+                          onChange={(event) => updateMember(index, { role: event.target.value })}
+                        />
+                      </div>
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <Label>
+                        <T>Agent</T>
+                      </Label>
+                      <Select
+                        value={member.instance}
+                        onValueChange={(value) => {
+                          if (value === null) return;
+                          const next = props.candidates.find((entry) => entry.instanceId === value);
+                          updateMember(index, {
+                            instance: value,
+                            ...(next !== undefined ? { model: next.models[0]?.slug ?? "" } : {}),
+                          });
+                        }}
+                      >
+                        <SelectTrigger
+                          aria-label={gt({ context: "team member agent picker" })`Agent`}
+                        >
+                          <SelectValue>{candidate?.name ?? member.instance}</SelectValue>
+                        </SelectTrigger>
+                        <SelectPopup>
+                          {props.candidates.map((entry) => (
+                            <SelectItem key={entry.instanceId} value={entry.instanceId}>
+                              {entry.name}
+                            </SelectItem>
+                          ))}
+                        </SelectPopup>
+                      </Select>
+                      {candidate === null ? null : (
+                        <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                          {availabilityIcon(candidate.availability)}
+                          {availabilityLabel(candidate.availability)}
+                          {candidate.diagnostic === null ? null : (
+                            <span className="text-muted-foreground">
+                              · {candidateDiagnosticLabel(candidate.diagnostic)}
+                            </span>
+                          )}
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="flex flex-col gap-1.5">
+                        <Label>
+                          <T>Model</T>
+                        </Label>
+                        <Select
+                          value={member.model}
+                          onValueChange={(value) => {
+                            if (value !== null) updateMember(index, { model: value });
+                          }}
+                        >
+                          <SelectTrigger aria-label={gt`Model`}>
+                            <SelectValue>{member.model || gt`No models`}</SelectValue>
+                          </SelectTrigger>
+                          <SelectPopup>
+                            {candidate?.models.map((entry) => (
+                              <SelectItem key={entry.slug} value={entry.slug}>
+                                {entry.name}
+                              </SelectItem>
+                            ))}
+                          </SelectPopup>
+                        </Select>
+                      </div>
+                      {effortOptions.length === 0 ? null : (
+                        <div className="flex flex-col gap-1.5">
+                          <Label>
+                            <T>Reasoning effort</T>
+                          </Label>
+                          <Select
+                            value={member.effort === "" ? null : member.effort}
+                            onValueChange={(value) => updateMember(index, { effort: value ?? "" })}
+                          >
+                            <SelectTrigger aria-label={gt`Reasoning effort`}>
+                              <SelectValue>
+                                {member.effort === "" ? gt`None` : member.effort}
+                              </SelectValue>
+                            </SelectTrigger>
+                            <SelectPopup>
+                              {effortOptions.map((option) => (
+                                <SelectItem key={option.id} value={option.id}>
+                                  {option.label}
+                                </SelectItem>
+                              ))}
+                            </SelectPopup>
+                          </Select>
+                        </div>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div className="flex flex-col gap-1.5">
+                        <Label htmlFor={`${member.id}-tools`}>
+                          <T>Tools (comma-separated)</T>
+                        </Label>
+                        <Input
+                          id={`${member.id}-tools`}
+                          value={member.tools.join(", ")}
+                          placeholder={gt`Leave empty for none`}
+                          onChange={(event) =>
+                            updateMember(index, {
+                              tools: event.target.value
+                                .split(",")
+                                .map((tool) => tool.trim())
+                                .filter((tool) => tool !== ""),
+                            })
+                          }
+                        />
+                      </div>
+                      <div className="flex flex-col gap-1.5">
+                        <Label>
+                          <T>Level</T>
+                        </Label>
+                        <Select
+                          value={member.level}
+                          onValueChange={(value) => updateMember(index, { level: value ?? 0 })}
+                        >
+                          <SelectTrigger aria-label={gt`Member level`}>
+                            <SelectValue>{levelLabel(member.level)}</SelectValue>
+                          </SelectTrigger>
+                          <SelectPopup>
+                            {[0, 1, 2, 3, 4].map((level) => (
+                              <SelectItem key={level} value={level}>
+                                {levelLabel(level)}
+                              </SelectItem>
+                            ))}
+                          </SelectPopup>
+                        </Select>
+                      </div>
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                      <Label htmlFor={`${member.id}-prompt`}>
+                        <T>Prompt</T>
+                      </Label>
+                      <Textarea
+                        id={`${member.id}-prompt`}
+                        value={member.prompt}
+                        onChange={(event) => updateMember(index, { prompt: event.target.value })}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <Button variant="outline" onClick={addMember}>
+              <PlusIcon className="size-4" />
+              <T>Add member</T>
+            </Button>
+
+            {members.length === 0 ? null : (
+              <div className="flex flex-col gap-1.5">
+                <Label>
+                  <T>Leader (optional)</T>
+                </Label>
+                <Select value={leader} onValueChange={(value) => setLeader(value)}>
+                  <SelectTrigger aria-label={gt`Team leader`}>
+                    <SelectValue>{leader === null ? gt`No leader` : leader}</SelectValue>
+                  </SelectTrigger>
+                  <SelectPopup>
+                    <SelectItem value={null}>
+                      <T>No leader</T>
+                    </SelectItem>
+                    {members.map((member) => (
+                      <SelectItem key={member.id} value={member.id}>
+                        {member.name.trim() === "" ? member.id : member.name}
+                      </SelectItem>
+                    ))}
+                  </SelectPopup>
+                </Select>
+              </div>
+            )}
+
+            {problem === null ? null : (
+              <p className="flex items-start gap-2 text-sm text-warning-foreground">
+                <TriangleAlertIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                {rosterProblemLabel(problem)}
+              </p>
+            )}
+            {draftSaved ? (
+              <p aria-live="polite" className="flex items-center gap-2 text-sm text-foreground">
+                <CircleCheckIcon className="size-4" aria-hidden="true" />
+                <T>Draft saved</T>
+              </p>
+            ) : null}
+            {errorRow}
+            <div className="flex flex-wrap items-center gap-2">
+              <Button onClick={() => void confirm()} disabled={!canConfirm}>
+                <T>Confirm team</T>
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => void saveDraft()}
+                disabled={busy || props.loading}
+              >
+                <T>Save draft</T>
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => void skip()}
+                disabled={busy || props.loading}
+              >
+                <T>Skip</T>
+              </Button>
+              <Button variant="ghost" onClick={props.onCancel} disabled={busy}>
+                <T>Cancel</T>
+              </Button>
+            </div>
+          </>
+        )}
+        {view === "manual" ? null : errorRow}
+      </div>
+    </section>
+  );
+}
