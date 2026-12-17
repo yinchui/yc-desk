@@ -137,6 +137,26 @@ export function deskTimelineRows(
     const record = bodyRecord(event);
     if (record === null) continue;
     switch (record.type) {
+      case "reply": {
+        const memberId = bodyString(record, "member");
+        if (!memberId) continue;
+        const taskId = bodyString(record, "taskId");
+        rows.push({
+          kind: "message",
+          seq: event.seq,
+          eventId: event.id,
+          eventIds: [event.id],
+          sender: { memberId },
+          text: bodyString(record, "text") ?? "",
+          replyTo: null,
+          route: null,
+          taskId,
+          taskState: taskId ? (taskById.get(taskId)?.state ?? null) : null,
+          artifact: null,
+          run: bodyString(record, "run"),
+        });
+        continue;
+      }
       case "post": {
         rows.push({
           kind: "message",

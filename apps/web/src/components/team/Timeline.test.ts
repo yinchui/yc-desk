@@ -315,3 +315,18 @@ test("YC Desk 发送后等待中的用户消息事件立即投影为 You 消息"
     },
   ]);
 });
+
+test("projects a completed run as a reply from the actual team member", () => {
+  const rows = deskTimelineRows(
+    [
+      deskEvent({
+        id: "reply:r",
+        seq: 4,
+        kind: "reply",
+        body: { type: "reply", member: "m1", run: "r", text: "final" },
+      }),
+    ],
+    [],
+  );
+  expect(rows).toMatchObject([{ sender: { memberId: "m1" }, text: "final", run: "r" }]);
+});

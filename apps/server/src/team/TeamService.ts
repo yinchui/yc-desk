@@ -1162,6 +1162,73 @@ const make = Effect.gen(function* () {
       );
   });
 
+  // A send receipt only means the turn was accepted. Reconcile persisted terminal
+  // runs as well as live ones so a restart never requires resending the prompt.
+  const collectReplies = Effect.fn("TeamService.collectReplies")(function* (
+    scope: TeamStore.TeamScope,
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+  ) {
+    const { workspace, room } = scope;
+    const rows = yield* sql<{
+      msg: string;
+      member: string;
+      attempt: number;
+      run: string;
+      status: string;
+      answer: string | null;
+    }>`
+      SELECT d.msg,d.member,d.attempt,d.run,r.status,
+        (SELECT json_extract(m.payload_json,'$.text') FROM orchestration_v2_projection_messages m
+         WHERE m.run_id=d.run AND m.thread_id=b.thread AND m.role='assistant' AND m.streaming=0
+         ORDER BY m.created_at DESC,m.rowid DESC LIMIT 1) AS answer
+      FROM yc_delivery d JOIN yc_binding b ON b.workspace=d.workspace AND b.room=d.room AND b.member=d.member
+      JOIN orchestration_v2_projection_runs r ON r.run_id=d.run AND r.thread_id=b.thread
+      WHERE d.workspace=${workspace} AND d.room=${room} AND d.state='sent'
+        AND r.status IN ('completed','interrupted','failed','cancelled')
+        AND NOT EXISTS(SELECT 1 FROM yc_event e WHERE e.workspace=d.workspace AND e.room=d.room AND e.id='reply:'||d.run)`;
+    for (const row of rows) {
+      const taskId = row.msg.startsWith("task:") ? row.msg.slice(5) : null;
+      const text = row.status === "completed" ? row.answer?.trim() : undefined;
+      yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const inserted = yield* sql<{ seq: number }>`INSERT INTO yc_event(workspace,room,id,body)
+          VALUES(${workspace},${room},${"reply:" + row.run},${encodeJsonString({
+            type: "reply",
+            member: row.member,
+            run: row.run,
+            taskId,
+            text:
+              text ||
+              (row.status === "completed"
+                ? "运行结束，未收到文字回复。"
+                : row.status === "failed"
+                  ? "运行失败。"
+                  : "运行已中断。"),
+          })}) ON CONFLICT(workspace,room,id) DO NOTHING RETURNING seq`;
+          if (!inserted.length || taskId === null) return;
+          const task = (yield* store.readTasks(scope)).find((t) => t.id === taskId);
+          if (!task || task.attempt !== row.attempt || task.member !== row.member) return;
+          const input = { scope, taskId, attempt: task.attempt, revision: task.revision };
+          if (task.state === "running" && text) {
+            yield* scheduler.complete({ ...input, artifact: row.run });
+          } else if (task.state === "running" || task.state === "stopping") {
+            yield* scheduler.fail({
+              ...input,
+              error:
+                task.state === "stopping"
+                  ? "stopped"
+                  : row.status === "completed"
+                    ? "empty_reply"
+                    : row.status,
+            });
+          }
+        }),
+      );
+    }
+    if (rows.length) yield* revalidateQueue(scope, environmentId, projectId);
+  });
+
   const command = Effect.fn("TeamService.command")(function* (
     input: DeskCommand,
     context: DeskSessionContext,
@@ -1297,6 +1364,12 @@ const make = Effect.gen(function* () {
           cursor.room,
           cursor.projectId,
           highWater,
+        );
+        yield* Effect.forkScoped(
+          collectReplies({ workspace, room: cursor.room }, environmentId, projectId).pipe(
+            Effect.catch((error) => logScanError(error)),
+            Effect.repeat(Schedule.spaced("1 second")),
+          ),
         );
         // A per-subscription tail scanner lives and dies with this stream's scope, so a
         // non-command writer's rows reach the live subscriber (deterministic: tests advance
