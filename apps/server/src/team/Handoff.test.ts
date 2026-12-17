@@ -11,6 +11,7 @@ import {
 } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -26,7 +27,7 @@ import {
   type ThreadManagementSendResult,
 } from "../orchestration-v2/ThreadManagementService.ts";
 import { memberThreadId, workspaceKey } from "./Delivery.ts";
-import { wake } from "./Handoff.ts";
+import { encodeHandoffEvent, wake } from "./Handoff.ts";
 import * as TeamRelay from "./TeamRelay.ts";
 import * as TeamStore from "./TeamStore.ts";
 import * as ThreadBridge from "./ThreadBridge.ts";
@@ -116,6 +117,7 @@ type FakeState = {
   sendCalls: number;
   startCalls: number;
   createCalls: number;
+  sendFailure: boolean;
 };
 
 const makeFakeState = (): FakeState => ({
@@ -125,6 +127,7 @@ const makeFakeState = (): FakeState => ({
   sendCalls: 0,
   startCalls: 0,
   createCalls: 0,
+  sendFailure: false,
 });
 
 const makeFakeTm = (state: FakeState) => {
@@ -151,7 +154,8 @@ const makeFakeTm = (state: FakeState) => {
       return Effect.succeed({ sequence: 0, storedEvents: [] });
     },
     sendToThread: (input: { readonly commandId: string; readonly messageId: string }) =>
-      Effect.sync(() => {
+      Effect.gen(function* () {
+        if (state.sendFailure) return yield* Effect.die("simulated send crash");
         state.sendCalls += 1;
         const existing = state.runByCommand.get(input.commandId);
         if (existing !== undefined) {
@@ -272,6 +276,7 @@ it.effect("B10 定向提及投递唤醒目标并写入结构化事件", () => {
       assert.equal(receipt.paused, false);
       assert.equal(receipt.depth, 0);
       assert.isTrue(receipt.messageId !== null);
+      assert.isTrue(receipt.runId !== null);
 
       const sql = yield* SqlClient.SqlClient;
       const events = yield* sql<{ readonly body: string }>`
@@ -309,6 +314,8 @@ it.effect("B10 重复 clientRequestId 返回原收据且不重复投递", () => 
       const first = yield* relay.send(sendInput());
       const second = yield* relay.send(sendInput());
       assert.deepEqual(second, first);
+      assert.equal(second.delivered, true);
+      assert.isTrue(second.runId !== null);
       assert.equal(state.sendCalls, 1);
 
       const sql = yield* SqlClient.SqlClient;
@@ -349,6 +356,7 @@ it.effect("B10 普通进度日志带 @ 不唤醒不投递", () => {
       assert.equal(receipt.delivered, false);
       assert.equal(receipt.paused, false);
       assert.equal(receipt.messageId, null);
+      assert.equal(receipt.runId, null);
 
       const sql = yield* SqlClient.SqlClient;
       const deliveries = yield* sql<{ readonly msg: string }>`
@@ -359,7 +367,7 @@ it.effect("B10 普通进度日志带 @ 不唤醒不投递", () => {
   );
 });
 
-it.effect("B10 两成员互相点名直到深度上限暂停并请求用户介入", () => {
+it.effect("B10 两成员互相点名（无 replyTo）直到深度上限暂停并请求用户介入", () => {
   const state = makeFakeState();
   const provide = makeProvideRelay(state);
   return provide(
@@ -367,46 +375,21 @@ it.effect("B10 两成员互相点名直到深度上限暂停并请求用户介�
       yield* seedAb();
       const relay = yield* TeamRelay.TeamRelay;
 
-      // A -> B (depth 0), B -> A (1), A -> B (2), B -> A (3), A -> B (4, paused).
+      // No replyTo anywhere: depth must still accumulate server-side, never reset by omission.
       const m1 = yield* relay.send(
-        sendInput({
-          callerThreadId: threadA,
-          targetMemberId: "b",
-          clientRequestId: "m1",
-          replyTo: null,
-        }),
+        sendInput({ callerThreadId: threadA, targetMemberId: "b", clientRequestId: "m1" }),
       );
       const m2 = yield* relay.send(
-        sendInput({
-          callerThreadId: threadB,
-          targetMemberId: "a",
-          clientRequestId: "m2",
-          replyTo: "handoff:m1",
-        }),
+        sendInput({ callerThreadId: threadB, targetMemberId: "a", clientRequestId: "m2" }),
       );
       const m3 = yield* relay.send(
-        sendInput({
-          callerThreadId: threadA,
-          targetMemberId: "b",
-          clientRequestId: "m3",
-          replyTo: "handoff:m2",
-        }),
+        sendInput({ callerThreadId: threadA, targetMemberId: "b", clientRequestId: "m3" }),
       );
       const m4 = yield* relay.send(
-        sendInput({
-          callerThreadId: threadB,
-          targetMemberId: "a",
-          clientRequestId: "m4",
-          replyTo: "handoff:m3",
-        }),
+        sendInput({ callerThreadId: threadB, targetMemberId: "a", clientRequestId: "m4" }),
       );
       const m5 = yield* relay.send(
-        sendInput({
-          callerThreadId: threadA,
-          targetMemberId: "b",
-          clientRequestId: "m5",
-          replyTo: "handoff:m4",
-        }),
+        sendInput({ callerThreadId: threadA, targetMemberId: "b", clientRequestId: "m5" }),
       );
 
       assert.equal(m1.depth, 0);
@@ -428,13 +411,131 @@ it.effect("B10 两成员互相点名直到深度上限暂停并请求用户介�
   );
 });
 
+it.effect("B10 有效 replyTo 递增且伪造/跨群聊 replyTo 不能重置接力深度", () => {
+  const state = makeFakeState();
+  const provide = makeProvideRelay(state);
+  return provide(
+    Effect.gen(function* () {
+      yield* seedAb();
+      const relay = yield* TeamRelay.TeamRelay;
+      const sql = yield* SqlClient.SqlClient;
+
+      // A -> B depth 0.
+      const m1 = yield* relay.send(
+        sendInput({ callerThreadId: threadA, targetMemberId: "b", clientRequestId: "r1" }),
+      );
+      assert.equal(m1.depth, 0);
+
+      // Valid replyTo increments: B -> A replies to r1's event.
+      const m2 = yield* relay.send(
+        sendInput({
+          callerThreadId: threadB,
+          targetMemberId: "a",
+          clientRequestId: "r2",
+          replyTo: "handoff:r1",
+        }),
+      );
+      assert.equal(m2.depth, 1);
+
+      // Forged replyTo (nonexistent) cannot reset depth: A -> B still accumulates to 2.
+      const m3 = yield* relay.send(
+        sendInput({
+          callerThreadId: threadA,
+          targetMemberId: "b",
+          clientRequestId: "r3",
+          replyTo: "handoff:ghost",
+        }),
+      );
+      assert.equal(m3.depth, 2);
+
+      // A handoff event in another room is not a valid parent: cross-room replyTo cannot reset depth.
+      yield* sql`
+        INSERT INTO yc_event (workspace, room, id, body)
+        VALUES (${TEST_WORKSPACE}, 'other', 'handoff:other', ${encodeHandoffEvent({
+          type: "handoff",
+          kind: "mention",
+          target: "b",
+          sender: "a",
+          text: "other room",
+          replyTo: null,
+          depth: 5,
+        })})`;
+      const m4 = yield* relay.send(
+        sendInput({
+          callerThreadId: threadB,
+          targetMemberId: "a",
+          clientRequestId: "r4",
+          replyTo: "handoff:other",
+        }),
+      );
+      assert.equal(m4.depth, 3);
+    }),
+  );
+});
+
+it.effect("B10 reset 用户边界开启新链条且进度事件不重置接力深度", () => {
+  const state = makeFakeState();
+  const provide = makeProvideRelay(state);
+  return provide(
+    Effect.gen(function* () {
+      yield* seedAb();
+      const relay = yield* TeamRelay.TeamRelay;
+
+      const m1 = yield* relay.send(
+        sendInput({ callerThreadId: threadA, targetMemberId: "b", clientRequestId: "s1" }),
+      );
+      assert.equal(m1.depth, 0);
+
+      // A plain progress event must not reset (nor advance) the loop depth.
+      yield* relay.send(
+        sendInput({ kind: "progress", callerThreadId: threadB, clientRequestId: "s-progress" }),
+      );
+
+      const m2 = yield* relay.send(
+        sendInput({ callerThreadId: threadB, targetMemberId: "a", clientRequestId: "s2" }),
+      );
+      assert.equal(m2.depth, 1);
+
+      // A user-turn boundary restarts the chain.
+      yield* relay.reset({ workspace: TEST_WORKSPACE, room });
+      const m3 = yield* relay.send(
+        sendInput({ callerThreadId: threadA, targetMemberId: "b", clientRequestId: "s3" }),
+      );
+      assert.equal(m3.depth, 0);
+    }),
+  );
+});
+
+it.effect("B10 ready/review 集成唤醒路径", () => {
+  const state = makeFakeState();
+  const provide = makeProvideRelay(state);
+  return provide(
+    Effect.gen(function* () {
+      yield* seedAb();
+      const relay = yield* TeamRelay.TeamRelay;
+      const ready = yield* relay.send(sendInput({ kind: "ready", clientRequestId: "ready-1" }));
+      assert.equal(ready.delivered, true);
+      assert.equal(ready.paused, false);
+      const review = yield* relay.send(
+        sendInput({
+          kind: "review",
+          callerThreadId: threadB,
+          targetMemberId: "a",
+          clientRequestId: "review-1",
+        }),
+      );
+      assert.equal(review.delivered, true);
+      assert.equal(review.depth, 1);
+    }),
+  );
+});
+
 it.effect("B10 伪造身份、非成员、跨群聊与跨工作区被拒绝", () => {
   const state = makeFakeState();
   const provide = makeProvideRelay(state);
   return provide(
     Effect.gen(function* () {
       const relay = yield* TeamRelay.TeamRelay;
-      // Roster a/b/c; a and b live in room "r", c lives in room "other".
       yield* seed(
         TEST_WORKSPACE,
         [
@@ -450,7 +551,6 @@ it.effect("B10 伪造身份、非成员、跨群聊与跨工作区被拒绝", ()
         ["a", "b", "c"],
       );
 
-      // Caller thread is not bound to any member.
       const forged = yield* relay
         .send(sendInput({ callerThreadId: ThreadId.make("thread:unknown") }))
         .pipe(Effect.result);
@@ -458,7 +558,6 @@ it.effect("B10 伪造身份、非成员、跨群聊与跨工作区被拒绝", ()
       if (Result.isFailure(forged))
         assert.equal(forged.failure._tag, "TeamRelayCallerNotMemberError");
 
-      // Target is not in the roster.
       const nonMember = yield* relay
         .send(sendInput({ targetMemberId: "ghost", clientRequestId: "n1" }))
         .pipe(Effect.result);
@@ -466,7 +565,6 @@ it.effect("B10 伪造身份、非成员、跨群聊与跨工作区被拒绝", ()
       if (Result.isFailure(nonMember))
         assert.equal(nonMember.failure._tag, "TeamRelayTargetNotMemberError");
 
-      // Target is a roster member but bound to a different room.
       const crossRoom = yield* relay
         .send(sendInput({ targetMemberId: "c", clientRequestId: "r1" }))
         .pipe(Effect.result);
@@ -474,7 +572,6 @@ it.effect("B10 伪造身份、非成员、跨群聊与跨工作区被拒绝", ()
       if (Result.isFailure(crossRoom))
         assert.equal(crossRoom.failure._tag, "TeamRelayCrossRoomError");
 
-      // Caller thread is bound to a different workspace than the scope-derived one.
       yield* seed(
         "other-ws",
         [{ workspace: "other-ws", room, member: "a", thread: ThreadId.make("thread:a-other") }],
@@ -487,8 +584,40 @@ it.effect("B10 伪造身份、非成员、跨群聊与跨工作区被拒绝", ()
       if (Result.isFailure(crossWorkspace))
         assert.equal(crossWorkspace.failure._tag, "TeamRelayCrossWorkspaceError");
 
-      // Nothing above produced a delivery.
       assert.equal(state.sendCalls, 0);
+    }),
+  );
+});
+
+it.effect("B10 投递失败后重试不谎报 delivered 且成功后可愈合", () => {
+  const state = makeFakeState();
+  const provide = makeProvideRelay(state);
+  return provide(
+    Effect.gen(function* () {
+      yield* seedAb();
+      const relay = yield* TeamRelay.TeamRelay;
+
+      // First attempt: the delivery crashes after the handoff event is written.
+      state.sendFailure = true;
+      const first = yield* Effect.exit(relay.send(sendInput()));
+      assert.isTrue(Exit.isFailure(first));
+
+      // Retry while still failing: must never claim delivered:true (the message is undelivered).
+      const retry = yield* Effect.exit(relay.send(sendInput()));
+      assert.isTrue(Exit.isFailure(retry));
+
+      // Once the send path recovers, the same clientRequestId heals to a real delivery.
+      state.sendFailure = false;
+      const healed = yield* relay.send(sendInput());
+      assert.equal(healed.delivered, true);
+      assert.equal(healed.depth, 0);
+      assert.isTrue(healed.runId !== null);
+      assert.equal(state.sendCalls, 1);
+
+      // A further replay returns the same receipt and never sends twice.
+      const replay = yield* relay.send(sendInput());
+      assert.deepEqual(replay, healed);
+      assert.equal(state.sendCalls, 1);
     }),
   );
 });

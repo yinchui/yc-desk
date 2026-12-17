@@ -46,10 +46,11 @@ export type TeamRelaySendInput = {
 export const TeamRelayReceiptSchema = Schema.Struct({
   eventId: Schema.String,
   messageId: Schema.NullOr(Schema.String),
+  runId: Schema.NullOr(Schema.String),
   kind: Schema.Literals(["mention", "ready", "review", "progress"]),
   depth: Schema.Int,
   targetMemberId: Schema.String,
-  /** A wake delivery was dispatched to the target's dedicated thread. */
+  /** True only when a delivery row reached a sent/uncertain state; never a recomputed claim. */
   delivered: Schema.Boolean,
   /** The auto-relay chain reached its cap; the user must intervene before it continues. */
   paused: Schema.Boolean,
@@ -128,7 +129,11 @@ export const defaultConfigLayer = Layer.succeed(TeamRelayConfig, { cap: DEFAULT_
 
 export class TeamRelay extends Context.Service<
   TeamRelay,
-  { readonly send: (input: TeamRelaySendInput) => Effect.Effect<TeamRelayReceipt, TeamRelayError> }
+  {
+    readonly send: (input: TeamRelaySendInput) => Effect.Effect<TeamRelayReceipt, TeamRelayError>;
+    /** A user-turn boundary (C12) restarts the room's auto-relay chain at depth 0. */
+    readonly reset: (scope: TeamStore.TeamScope) => Effect.Effect<void, TeamStore.TeamStoreError>;
+  }
 >()("t3/team/TeamRelay") {}
 
 /** Roster member ids; an invalid or missing roster admits no one. */
@@ -141,6 +146,8 @@ const decodeMemberIds = (raw: string | null): readonly string[] => {
     return [];
   }
 };
+
+const WAKING_KINDS: ReadonlySet<HandoffKind> = new Set(["mention", "ready", "review"]);
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -174,35 +181,28 @@ const make = Effect.gen(function* () {
     return { workspace, room: caller.room, member: caller.member };
   });
 
-  const resolveDepth = Effect.fn("TeamRelay.resolveDepth")(function* (
+  /** The parent's depth, or -1 when replyTo is absent, cross-room, forged, or not a handoff event. */
+  const validParentDepth = Effect.fn("TeamRelay.validParentDepth")(function* (
     scope: TeamStore.TeamScope,
-    replyTo: string | null,
+    replyTo: string,
   ) {
-    if (replyTo === null) return 0;
     const rows = yield* sql<{ readonly body: string }>`
       SELECT body FROM yc_event
       WHERE workspace = ${scope.workspace} AND room = ${scope.room} AND id = ${replyTo}`;
     const decoded = rows[0] === undefined ? null : decodeHandoffEvent(rows[0].body);
-    return decoded === null ? 0 : decoded.depth + 1;
+    return decoded === null ? -1 : decoded.depth;
   });
 
-  const receipt = (
-    input: TeamRelaySendInput,
-    depth: number,
-    clientRequestId: string,
-  ): TeamRelayReceipt => {
-    const delivers = wake(input.kind, depth, cap, false);
-    const paused = input.kind !== "progress" && !delivers;
-    return {
-      eventId: handoffEventId(clientRequestId),
-      messageId: delivers ? handoffDeliveryMessageId(clientRequestId) : null,
-      kind: input.kind,
-      depth,
-      targetMemberId: input.targetMemberId,
-      delivered: delivers,
-      paused,
-    };
-  };
+  /** Room-wide monotonic chain counter, incremented only by waking handoffs, never by progress. */
+  const bumpChain = (scope: TeamStore.TeamScope) =>
+    sql<{ readonly depth: number }>`
+      INSERT INTO yc_relay (workspace, room, depth) VALUES (${scope.workspace}, ${scope.room}, 0)
+      ON CONFLICT(workspace, room) DO UPDATE SET depth = yc_relay.depth + 1
+      RETURNING depth`;
+
+  const resetChain = Effect.fn("TeamRelay.reset")(function* (scope: TeamStore.TeamScope) {
+    yield* sql`DELETE FROM yc_relay WHERE workspace = ${scope.workspace} AND room = ${scope.room}`;
+  });
 
   const send = Effect.fn("TeamRelay.send")(function* (input: TeamRelaySendInput) {
     const workspace = workspaceKey(input.environmentId, input.projectId);
@@ -231,40 +231,64 @@ const make = Effect.gen(function* () {
       });
     }
 
-    const depth = yield* resolveDepth(scope, input.replyTo);
+    const waking = WAKING_KINDS.has(input.kind);
     const eventId = handoffEventId(input.clientRequestId);
-    const body = encodeHandoffEvent({
-      type: "handoff",
-      kind: input.kind,
-      target: input.targetMemberId,
-      sender: caller.member,
-      text: input.text,
-      replyTo: input.replyTo,
-      depth,
-    });
 
-    // Idempotent by clientRequestId: a replay returns the original receipt, a different body conflicts.
+    // Idempotent by clientRequestId: a replay keeps the stored depth and reuses the stored outcome;
+    // a different action body conflicts.
     const existing = yield* sql<{ readonly body: string }>`
       SELECT body FROM yc_event
       WHERE workspace = ${workspace} AND room = ${caller.room} AND id = ${eventId}`;
-    const seen = existing.length > 0;
-    if (seen && existing[0]!.body !== body) {
+    const stored = existing.length === 0 ? null : decodeHandoffEvent(existing[0]!.body);
+    if (
+      stored !== null &&
+      (stored.kind !== input.kind ||
+        stored.target !== input.targetMemberId ||
+        stored.sender !== caller.member ||
+        stored.text !== input.text ||
+        stored.replyTo !== (input.replyTo ?? null))
+    ) {
       return yield* new TeamRelayConflictError({
         workspace,
         room: caller.room,
         id: eventId,
       });
     }
-    if (!seen) yield* store.postEvent(scope, eventId, body);
 
-    // Only mention/ready/review wake the target; progress is display-only and never delivers.
-    // `seen` blocks a re-delivery of an already-recorded action.
-    if (wake(input.kind, depth, cap, seen)) {
+    let depth: number;
+    if (stored !== null) {
+      depth = stored.depth;
+    } else {
+      // Server chain is replyTo-independent: omitting or forging replyTo cannot lower depth.
+      const parentDepth =
+        waking && input.replyTo !== null ? yield* validParentDepth(scope, input.replyTo) : -1;
+      const chain = waking ? (yield* bumpChain(scope))[0]!.depth : 0;
+      depth = waking ? Math.max(parentDepth + 1, chain) : 0;
+      yield* store.postEvent(
+        scope,
+        eventId,
+        encodeHandoffEvent({
+          type: "handoff",
+          kind: input.kind,
+          target: input.targetMemberId,
+          sender: caller.member,
+          text: input.text,
+          replyTo: input.replyTo,
+          depth,
+        }),
+      );
+    }
+
+    const delivers = wake(input.kind, depth, cap, false);
+    const deliveryMessageId = handoffDeliveryMessageId(input.clientRequestId);
+    if (delivers) {
+      // ThreadBridge.deliver is idempotent: a replay of a sent delivery returns "replayed" without
+      // a second send; a replay of a failed first attempt re-attempts and heals it.
       yield* bridge.deliver({
         environmentId: input.environmentId,
         workspace,
         room: caller.room,
-        message: handoffDeliveryMessageId(input.clientRequestId),
+        message: deliveryMessageId,
         text: input.text,
         member: input.targetMemberId,
         attempt: 1,
@@ -276,10 +300,37 @@ const make = Effect.gen(function* () {
         creationSource: input.creationSource,
       });
     }
-    return receipt(input, depth, input.clientRequestId);
+
+    // Truthful receipt: delivered only when a delivery row actually reached sent/uncertain.
+    let delivered = false;
+    let runId: string | null = null;
+    if (delivers) {
+      const key: TeamStore.Attempt = {
+        workspace,
+        room: caller.room,
+        message: deliveryMessageId,
+        member: input.targetMemberId,
+        attempt: 1,
+        revision: 0,
+      };
+      const state = yield* store.deliveryState(key);
+      delivered = state !== undefined && (state.state === "sent" || state.state === "uncertain");
+      runId = state?.run ?? null;
+    }
+
+    return {
+      eventId,
+      messageId: delivers ? deliveryMessageId : null,
+      runId,
+      kind: input.kind,
+      depth,
+      targetMemberId: input.targetMemberId,
+      delivered,
+      paused: input.kind !== "progress" && !delivers,
+    } satisfies TeamRelayReceipt;
   });
 
-  return TeamRelay.of({ send });
+  return TeamRelay.of({ send, reset: resetChain });
 });
 
 export const layer = Layer.effect(TeamRelay, make);
