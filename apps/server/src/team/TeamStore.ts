@@ -379,6 +379,23 @@ export class TeamStore extends Context.Service<
     readonly pendingRequest: (
       workspace: string,
     ) => Effect.Effect<readonly RequestRecord[], SqlError.SqlError>;
+    /** One request row's state and room, for the deliveryFrom anchor validation. */
+    readonly readRequestState: (
+      workspace: string,
+      id: string,
+    ) => Effect.Effect<
+      { readonly state: string; readonly room: string } | undefined,
+      SqlError.SqlError
+    >;
+    /**
+     * Marks a parked request delivered after its team delivery succeeded; only a row still
+     * in state team-ready moves (a stale or concurrent duplicate never downgrades delivered).
+     */
+    readonly markDelivered: (
+      workspace: string,
+      room: string,
+      id: string,
+    ) => Effect.Effect<void, SqlError.SqlError>;
     /** Reserves one send command for a delivery key; returns true only on the first insert. */
     readonly reserveDelivery: (
       workspace: string,
@@ -637,6 +654,25 @@ const make = Effect.gen(function* () {
     return yield* sql<RequestRecord>`
       SELECT workspace, room, id, body, state FROM yc_request
       WHERE workspace = ${workspace} AND state = 'pending' ORDER BY id`;
+  });
+
+  const readRequestState = Effect.fn("TeamStore.readRequestState")(function* (
+    workspace: string,
+    id: string,
+  ) {
+    const rows = yield* sql<{ readonly state: string; readonly room: string }>`
+      SELECT state, room FROM yc_request WHERE workspace = ${workspace} AND id = ${id}`;
+    return rows[0];
+  });
+
+  const markDelivered = Effect.fn("TeamStore.markDelivered")(function* (
+    workspace: string,
+    room: string,
+    id: string,
+  ) {
+    yield* sql`
+      UPDATE yc_request SET state = 'delivered'
+      WHERE workspace = ${workspace} AND room = ${room} AND id = ${id} AND state = 'team-ready'`;
   });
 
   const reserveDelivery = Effect.fn("TeamStore.reserveDelivery")(function* (
@@ -1477,6 +1513,8 @@ const make = Effect.gen(function* () {
     reserveDelivery,
     bindThread,
     postEvent,
+    readRequestState,
+    markDelivered,
     reserve,
     deliveryState,
     claim,

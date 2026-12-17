@@ -3723,46 +3723,59 @@ export default function ChatView(props: ChatViewProps) {
   );
   const deliveryInFlightRef = useRef(new Set<string>());
   const deliveryAttemptedRef = useRef(new Set<string>());
-  const deliverParkedToTeam = useStableCallback(
-    (
-      pending: PendingOriginalMessage,
-      projectId: ProjectId,
-      options: { readonly force?: boolean } = {},
-    ) => {
-      // The delivery is a distinct command whose id derives from the parked id: retries
-      // replay one receipt instead of re-delivering, and the parked row stays distinguishable
-      // in the snapshot. The store tracks it so a failed delivery stays recoverable from the
-      // team shell without re-confirming.
-      const requestId = `deliver:${pending.requestId}`;
-      if (deliveryInFlightRef.current.has(requestId)) return;
-      // The watcher never re-attempts a failed delivery (that would loop); the retry button
-      // forces one.
-      if (!options.force && deliveryAttemptedRef.current.has(requestId)) return;
-      deliveryAttemptedRef.current = new Set([...deliveryAttemptedRef.current, requestId]);
-      deliveryInFlightRef.current = new Set([...deliveryInFlightRef.current, requestId]);
-      const workspace = teamWorkspaceKey(environmentId, projectId);
-      useTeamWorkspaceStore.getState().setDeliveryPending(workspace, pending);
-      void deskCommandOutcome({
-        projectId,
-        room: DESK_DEFAULT_ROOM,
-        requestId,
-        revision: deskRevisionOf(projectId),
-        action: "post",
-        body: { text: pending.prompt, to: [], auto: true },
-      }).then((outcome) => {
-        deliveryInFlightRef.current = new Set(
-          [...deliveryInFlightRef.current].filter((id) => id !== requestId),
-        );
-        if (outcome.ok) {
-          const state = useTeamWorkspaceStore.getState();
-          state.clearPending(workspace);
-          state.clearDeliveryPending(workspace);
-        } else {
-          useTeamWorkspaceStore.getState().setDeliveryError(workspace, outcome.message);
-        }
-      });
-    },
-  );
+  /** The fresh-id retry counter per parked request after a crash-stranded "pending" receipt. */
+  const deliveryRetryCountRef = useRef(new Map<string, number>());
+  const MAX_DELIVERY_RETRIES = 3;
+  const deliverParkedToTeam = useStableCallback(function deliverParked(
+    pending: PendingOriginalMessage,
+    projectId: ProjectId,
+    options: { readonly force?: boolean } = {},
+  ) {
+    // The delivery is a distinct command whose id derives from the parked id: retries
+    // replay one receipt instead of re-delivering, and the parked row stays distinguishable
+    // in the snapshot. The store tracks it so a failed delivery stays recoverable from the
+    // team shell without re-confirming.
+    const retryCount = deliveryRetryCountRef.current.get(pending.requestId) ?? 0;
+    // A crash-stranded receipt for the previous requestId answers "pending" forever, so a
+    // retry uses a fresh derived id while the stable deliveryFrom anchor keeps the delivery
+    // identity (and therefore sent-at-most-once) unchanged.
+    const requestId =
+      retryCount === 0
+        ? `deliver:${pending.requestId}`
+        : `deliver:${pending.requestId}:r${retryCount}`;
+    if (deliveryInFlightRef.current.has(requestId)) return;
+    // The watcher never re-attempts a failed delivery (that would loop); the retry button
+    // forces one.
+    if (!options.force && deliveryAttemptedRef.current.has(requestId)) return;
+    deliveryAttemptedRef.current = new Set([...deliveryAttemptedRef.current, requestId]);
+    deliveryInFlightRef.current = new Set([...deliveryInFlightRef.current, requestId]);
+    const workspace = teamWorkspaceKey(environmentId, projectId);
+    useTeamWorkspaceStore.getState().setDeliveryPending(workspace, pending);
+    void deskCommandOutcome({
+      projectId,
+      room: pending.room,
+      requestId,
+      revision: deskRevisionOf(projectId),
+      action: "post",
+      body: { text: pending.prompt, to: [], auto: true, deliveryFrom: pending.requestId },
+    }).then((outcome) => {
+      deliveryInFlightRef.current = new Set(
+        [...deliveryInFlightRef.current].filter((id) => id !== requestId),
+      );
+      if (outcome.ok) {
+        const state = useTeamWorkspaceStore.getState();
+        state.clearPending(workspace);
+        state.clearDeliveryPending(workspace);
+        deliveryRetryCountRef.current.delete(pending.requestId);
+      } else if (outcome.code === "pending" && retryCount < MAX_DELIVERY_RETRIES) {
+        // Still being applied (or crash-stranded): retry once more with a fresh id.
+        deliveryRetryCountRef.current.set(pending.requestId, retryCount + 1);
+        deliverParked(pending, projectId, { force: true });
+      } else {
+        useTeamWorkspaceStore.getState().setDeliveryError(workspace, outcome.message);
+      }
+    });
+  });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- delivers the confirmed parked request once its store slot exists (confirm-time or rehydration recovery); the derived id and the in-flight guard keep it exactly once
   useEffect(() => {
     if (!deskContainer || activeProject === null) return;
@@ -3848,6 +3861,7 @@ export default function ChatView(props: ChatViewProps) {
         prompt,
         requestId,
         hasNonTextContent,
+        DESK_DEFAULT_ROOM,
       );
     if (!hasNonTextContent) {
       // Text-only parked requests are recorded server-side (mode stays "new", nothing is

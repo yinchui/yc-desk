@@ -239,6 +239,8 @@ export type PendingOriginalMessage = {
   readonly hasNonTextContent: boolean;
   /** Stable id so the delivery desk post is idempotent and never delivered twice. */
   readonly requestId: string;
+  /** The room the parked row was recorded in; the delivery command must address it. */
+  readonly room: string;
   /**
    * The server-side park record's state: confirm/skip stay disabled until the park post
    * has a definitive receipt ("parked"), so a choose can never race a late park.
@@ -277,6 +279,7 @@ type TeamWorkspaceStore = {
     prompt: string,
     requestId: string,
     hasNonTextContent: boolean,
+    room: string,
   ) => void;
   /** Settles the park post: confirm/skip unlock only on a definitive receipt. */
   parkSettled: (workspace: string, ok: boolean, error: string | null) => void;
@@ -319,6 +322,7 @@ export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
                     // context stay on the single-player draft and are never parked server-side.
                     prompt: snapshot.pending.prompt,
                     requestId: snapshot.pending.id,
+                    room: snapshot.pending.room,
                     hasNonTextContent: false,
                     parkState: "parked",
                     parkError: null,
@@ -331,6 +335,7 @@ export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
                 : {
                     prompt: snapshot.readyToDeliver.prompt,
                     requestId: snapshot.readyToDeliver.id,
+                    room: snapshot.readyToDeliver.room,
                     hasNonTextContent: false,
                     parkState: "parked",
                     parkError: null,
@@ -343,7 +348,7 @@ export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
         },
       };
     }),
-  parkMessage: (workspace, prompt, requestId, hasNonTextContent) =>
+  parkMessage: (workspace, prompt, requestId, hasNonTextContent, room) =>
     set((state) => ({
       workspaces: {
         ...state.workspaces,
@@ -351,7 +356,14 @@ export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
           mode: "new",
           revision: 0,
           roster: null,
-          pending: { prompt, requestId, hasNonTextContent, parkState: "parking", parkError: null },
+          pending: {
+            prompt,
+            requestId,
+            room,
+            hasNonTextContent,
+            parkState: "parking",
+            parkError: null,
+          },
           setupOpen: true,
           deliveryPending: null,
           deliveryError: null,

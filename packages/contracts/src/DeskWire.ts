@@ -172,6 +172,13 @@ export const DeskPostBody = Schema.Struct({
   replyTo: Schema.optional(Schema.String),
   modelSelection: Schema.optional(ModelSelection),
   tasks: Schema.optional(Schema.Array(DeskTaskDraft)),
+  /**
+   * Parked-request delivery/recovery anchor: the id of the same-workspace, same-room
+   * `yc_request` row in state team-ready whose team delivery this post runs. The delivery
+   * identity derives from it (`post:deliver:<deliveryFrom>`), so a retry with a fresh
+   * requestId still dedupes through the reserve/claim machinery and sends at most once.
+   */
+  deliveryFrom: Schema.optional(Schema.String),
 });
 export type DeskPostBody = typeof DeskPostBody.Type;
 

@@ -85,6 +85,11 @@ class DeskCommandDenied extends Schema.TaggedError<DeskCommandDenied>()("DeskCom
   message: Schema.String,
 }) {}
 
+class DeskCommandCoded extends Schema.TaggedError<DeskCommandCoded>()("DeskCommandCoded", {
+  code: Schema.String,
+  message: Schema.String,
+}) {}
+
 function holdRpc<Input>(method: string, end: Effect.Effect<never, Error>) {
   let release = () => {};
   const held = new Promise<void>((resolve) => {
@@ -1680,13 +1685,79 @@ it("C14 重载后自动投递未完成的团队待发且只投递一次", async 
       expect.objectContaining({
         action: "post",
         requestId: "deliver:parked-7",
-        body: expect.objectContaining({ text: "Auto deliver", to: [], auto: true }),
+        body: expect.objectContaining({
+          text: "Auto deliver",
+          to: [],
+          auto: true,
+          deliveryFrom: "parked-7",
+        }),
       }),
     ),
   );
   expect(deskCommands.filter((command) => command.requestId === "deliver:parked-7")).toHaveLength(
     1,
   );
+});
+
+it("C14 崩溃遗留收据时自动换新 requestId 且以稳定锚只投递一次", async () => {
+  const deskCommands: DeskCommand[] = [];
+  let failFirst = true;
+  using _desk = answerRpc(WS_METHODS.deskCommand, (input: DeskCommand) => {
+    deskCommands.push(input);
+    if (input.action === "post" && input.requestId.startsWith("deliver:") && failFirst) {
+      failFirst = false;
+      return Effect.fail(new DeskCommandCoded({ code: "pending", message: "still being applied" }));
+    }
+    return Effect.succeed({ id: input.requestId, revision: 2 });
+  });
+  await using _app = await renderDeskThread(
+    "thread-c14-pending-retry",
+    deskTeamSetupSnapshot({
+      readyToDeliver: { id: "parked-7", prompt: "Auto deliver", room: "main" },
+    }),
+  );
+
+  await expect.element(page.getByText("Team conversation").first()).toBeVisible();
+  // The crash-stranded receipt wedges the old id; the watcher retries with a fresh derived id.
+  await vi.waitFor(() =>
+    expect(deskCommands.filter((command) => command.requestId.startsWith("deliver:"))).toHaveLength(
+      2,
+    ),
+  );
+  expect(deskCommands[0]!.requestId).toBe("deliver:parked-7");
+  expect(deskCommands[1]!.requestId).toBe("deliver:parked-7:r1");
+  for (const command of deskCommands) {
+    expect(command.body).toEqual(expect.objectContaining({ deliveryFrom: "parked-7" }));
+  }
+});
+
+it("C14 投递失败保留横幅可重试", async () => {
+  const deskCommands: DeskCommand[] = [];
+  let failFirst = true;
+  using _desk = answerRpc(WS_METHODS.deskCommand, (input: DeskCommand) => {
+    deskCommands.push(input);
+    if (input.action === "post" && input.requestId.startsWith("deliver:") && failFirst) {
+      failFirst = false;
+      return Effect.fail(new DeskCommandCoded({ code: "internal", message: "delivery failed" }));
+    }
+    return Effect.succeed({ id: input.requestId, revision: 2 });
+  });
+  await using _app = await renderDeskThread(
+    "thread-c14-deliver-retry",
+    deskTeamSetupSnapshot({
+      readyToDeliver: { id: "parked-8", prompt: "Banner retry", room: "main" },
+    }),
+  );
+
+  await expect.element(page.getByText("Team conversation").first()).toBeVisible();
+  await expect.element(page.getByText("delivery failed")).toBeVisible();
+  await page.getByRole("button", { name: "Retry delivery" }).click();
+  await vi.waitFor(() =>
+    expect(deskCommands.filter((command) => command.requestId.startsWith("deliver:"))).toHaveLength(
+      2,
+    ),
+  );
+  await expect.element(page.getByText("delivery failed")).not.toBeInTheDocument();
 });
 
 it("C14 订阅失败且无事件时显示离线重连提示", async () => {

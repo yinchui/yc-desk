@@ -7651,8 +7651,10 @@ it.effect("C14 未配置工作区返回 new 默认快照，远程会话被拒绝
 
 it.effect("C14 新工作区暂存的投递在确认后仅投递一次且重放不再投递", () =>
   Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
     const state = makeDeskFakeState();
     const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
     // No workspace row yet: the first post records the parked request (mode new, no delivery).
     const park = deskCommandPayload({
       requestId: "parked-9",
@@ -7678,11 +7680,20 @@ it.effect("C14 新工作区暂存的投递在确认后仅投递一次且重放�
     // retried confirms replay this receipt instead of re-delivering.
     const deliver = deskCommandPayload({
       requestId: "deliver:parked-9",
-      body: { text: "Deliver once?", to: [], auto: true },
+      body: { text: "Deliver once?", to: [], auto: true, deliveryFrom: "parked-9" },
     });
     const deliveryReceipt = yield* client[WS_METHODS.deskCommand](deliver);
     assert.strictEqual(deliveryReceipt.revision, 2);
     assert.strictEqual(state.sendCalls, 1);
+    // The durable completion marker flips the parked row, so a reload never re-delivers.
+    const marked = yield* sql<{ readonly state: string }>`
+      SELECT state FROM yc_request WHERE workspace = ${workspaceA} AND id = 'parked-9'`;
+    assert.strictEqual(marked[0]?.state, "delivered");
+    const snapshot = yield* client[WS_METHODS.deskSetup]({
+      projectId: "desk-project",
+      room: DESK_ROOM,
+    });
+    assert.strictEqual(snapshot.readyToDeliver, null);
 
     // A further replay never re-delivers.
     yield* client[WS_METHODS.deskCommand](deliver);
@@ -7720,8 +7731,10 @@ it.effect("C14 切换到单人模式由服务端持久化并反映在快照中",
 
 it.effect("C14 choose(confirm) 后未投递的待发经快照恢复且仅投递一次", () =>
   Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
     const state = makeDeskFakeState();
     const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
     // Park the request while the workspace is unconfigured.
     const park = deskCommandPayload({
       requestId: "parked-crash-1",
@@ -7751,7 +7764,7 @@ it.effect("C14 choose(confirm) 后未投递的待发经快照恢复且仅投递�
     // The hydration delivery uses the derived idempotent requestId.
     const deliver = deskCommandPayload({
       requestId: "deliver:parked-crash-1",
-      body: { text: "Crash window?", to: [], auto: true },
+      body: { text: "Crash window?", to: [], auto: true, deliveryFrom: "parked-crash-1" },
     });
     const receipt = yield* client[WS_METHODS.deskCommand](deliver);
     assert.strictEqual(receipt.revision, 2);
@@ -7768,6 +7781,180 @@ it.effect("C14 choose(confirm) 后未投递的待发经快照恢复且仅投递�
       room: DESK_ROOM,
     });
     assert.strictEqual(after.readyToDeliver, null);
+    const marked = yield* sql<{ readonly state: string }>`
+      SELECT state FROM yc_request WHERE workspace = ${workspaceA} AND id = 'parked-crash-1'`;
+    assert.strictEqual(marked[0]?.state, "delivered");
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
+it.effect("C14 投递命令已落行但未预约时快照仍暴露且新 requestId 恰好投递一次", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const state = makeDeskFakeState();
+    const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
+    yield* seedDeskWorkspace(workspaceA, "team", ["m1"], 2);
+    yield* sql`
+      INSERT INTO yc_request (workspace, room, id, body, state)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'parked-a',
+        ${JSON.stringify({ text: "Anchor A?", to: [], auto: true })}, 'team-ready')`;
+    // The crash wrote the deliver:<id> request row before any yc_delivery reservation.
+    yield* sql`
+      INSERT INTO yc_request (workspace, room, id, body, state)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'deliver:parked-a',
+        ${JSON.stringify({ text: "Anchor A?", to: [], auto: true })}, 'pending')`;
+
+    const snapshot = yield* client[WS_METHODS.deskSetup]({
+      projectId: "desk-project",
+      room: DESK_ROOM,
+    });
+    assert.strictEqual(snapshot.readyToDeliver?.id, "parked-a");
+    assert.strictEqual(state.sendCalls, 0);
+
+    // A fresh retry requestId with the stable anchor sends exactly once and marks delivered.
+    const retry = deskCommandPayload({
+      requestId: "deliver:parked-a:r1",
+      body: { text: "Anchor A?", to: [], auto: true, deliveryFrom: "parked-a" },
+    });
+    yield* client[WS_METHODS.deskCommand](retry);
+    assert.strictEqual(state.sendCalls, 1);
+    const marked = yield* sql<{ readonly state: string }>`
+      SELECT state FROM yc_request WHERE workspace = ${workspaceA} AND id = 'parked-a'`;
+    assert.strictEqual(marked[0]?.state, "delivered");
+    const after = yield* client[WS_METHODS.deskSetup]({
+      projectId: "desk-project",
+      room: DESK_ROOM,
+    });
+    assert.strictEqual(after.readyToDeliver, null);
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
+it.effect("C14 已发送但未标记的待发重试经稳定锚去重且补写标记", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const state = makeDeskFakeState();
+    const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
+    yield* seedDeskWorkspace(workspaceA, "team", ["m1"], 2);
+    yield* sql`
+      INSERT INTO yc_request (workspace, room, id, body, state)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'parked-b',
+        ${JSON.stringify({ text: "Anchor B?", to: [], auto: true })}, 'team-ready')`;
+    // The first delivery really sent, but the marker update was lost in a crash.
+    yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "deliver:parked-b",
+        body: { text: "Anchor B?", to: [], auto: true, deliveryFrom: "parked-b" },
+      }),
+    );
+    assert.strictEqual(state.sendCalls, 1);
+    yield* sql`
+      UPDATE yc_request SET state = 'team-ready'
+      WHERE workspace = ${workspaceA} AND id = 'parked-b'`;
+    const snapshot = yield* client[WS_METHODS.deskSetup]({
+      projectId: "desk-project",
+      room: DESK_ROOM,
+    });
+    assert.strictEqual(snapshot.readyToDeliver?.id, "parked-b");
+
+    // The retry re-delivers through the stable anchor: the reserve/claim dedupe keeps the
+    // send at most once, and the marker is repaired.
+    yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "deliver:parked-b:r1",
+        body: { text: "Anchor B?", to: [], auto: true, deliveryFrom: "parked-b" },
+      }),
+    );
+    assert.strictEqual(state.sendCalls, 1);
+    const marked = yield* sql<{ readonly state: string }>`
+      SELECT state FROM yc_request WHERE workspace = ${workspaceA} AND id = 'parked-b'`;
+    assert.strictEqual(marked[0]?.state, "delivered");
+    const after = yield* client[WS_METHODS.deskSetup]({
+      projectId: "desk-project",
+      room: DESK_ROOM,
+    });
+    assert.strictEqual(after.readyToDeliver, null);
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
+it.effect("C14 崩溃遗留收据使旧 requestId 挂起而新 requestId 恰好投递一次", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const state = makeDeskFakeState();
+    const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
+    yield* seedDeskWorkspace(workspaceA, "team", ["m1"], 2);
+    yield* sql`
+      INSERT INTO yc_request (workspace, room, id, body, state)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'parked-c',
+        ${JSON.stringify({ text: "Anchor C?", to: [], auto: true })}, 'team-ready')`;
+    // A crash-stranded receipt: the canonical of the old deliver command with a null receipt.
+    const canonical = JSON.stringify({
+      action: "post",
+      body: { auto: true, deliveryFrom: "parked-c", text: "Anchor C?", to: [] },
+    });
+    yield* sql`
+      INSERT INTO yc_event (workspace, room, id, body)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'receipt:deliver:parked-c',
+        ${JSON.stringify({ type: "receipt", canonical })} )`;
+
+    // The snapshot still exposes the parked row.
+    const snapshot = yield* client[WS_METHODS.deskSetup]({
+      projectId: "desk-project",
+      room: DESK_ROOM,
+    });
+    assert.strictEqual(snapshot.readyToDeliver?.id, "parked-c");
+
+    // The old requestId answers "pending" forever.
+    const wedged = yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "deliver:parked-c",
+        body: { text: "Anchor C?", to: [], auto: true, deliveryFrom: "parked-c" },
+      }),
+    ).pipe(Effect.flip);
+    assert.strictEqual((wedged as { readonly code?: string }).code, "pending");
+    assert.strictEqual(state.sendCalls, 0);
+
+    // The fresh requestId with the same anchor runs and sends exactly once.
+    yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "deliver:parked-c:r1",
+        body: { text: "Anchor C?", to: [], auto: true, deliveryFrom: "parked-c" },
+      }),
+    );
+    assert.strictEqual(state.sendCalls, 1);
+    const marked = yield* sql<{ readonly state: string }>`
+      SELECT state FROM yc_request WHERE workspace = ${workspaceA} AND id = 'parked-c'`;
+    assert.strictEqual(marked[0]?.state, "delivered");
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
+it.effect("C14 待发快照按房间隔离", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const state = makeDeskFakeState();
+    const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
+    yield* seedDeskWorkspace(workspaceA, "team", ["m1"], 2);
+    yield* sql`
+      INSERT INTO yc_request (workspace, room, id, body, state)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'parked-room-a',
+        ${JSON.stringify({ text: "Room A", to: [], auto: true })}, 'team-ready')`;
+    yield* sql`
+      INSERT INTO yc_request (workspace, room, id, body, state)
+      VALUES (${workspaceA}, 'other-room', 'parked-room-b',
+        ${JSON.stringify({ text: "Room B", to: [], auto: true })}, 'team-ready')`;
+
+    const inRoom = yield* client[WS_METHODS.deskSetup]({
+      projectId: "desk-project",
+      room: DESK_ROOM,
+    });
+    assert.strictEqual(inRoom.readyToDeliver?.id, "parked-room-a");
+    const otherRoom = yield* client[WS_METHODS.deskSetup]({
+      projectId: "desk-project",
+      room: "other-room",
+    });
+    assert.strictEqual(otherRoom.readyToDeliver?.id, "parked-room-b");
   }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
 );
 

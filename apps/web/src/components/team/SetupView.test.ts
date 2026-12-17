@@ -3,6 +3,7 @@ import { expect, test } from "vite-plus/test";
 import type { ProviderDriverKind, ServerProvider } from "@t3tools/contracts";
 
 import {
+  DESK_DEFAULT_ROOM,
   deskCandidateAvailability,
   deskSendContextHasNonTextContent,
   projectDeskCandidates,
@@ -186,7 +187,9 @@ test("C13 send context detects attachments and context beyond the prompt text", 
 test("C13 parkMessage records the non-text-content flag for the setup surface", () => {
   __resetTeamWorkspacesForTests();
   const workspace = teamWorkspaceKey("environment-a", "project-b");
-  useTeamWorkspaceStore.getState().parkMessage(workspace, "check this", "desk:req-1", true);
+  useTeamWorkspaceStore
+    .getState()
+    .parkMessage(workspace, "check this", "desk:req-1", true, DESK_DEFAULT_ROOM);
   expect(useTeamWorkspaceStore.getState().workspaces[workspace]).toEqual({
     mode: "new",
     revision: 0,
@@ -194,6 +197,7 @@ test("C13 parkMessage records the non-text-content flag for the setup surface", 
     pending: {
       prompt: "check this",
       requestId: "desk:req-1",
+      room: "main",
       hasNonTextContent: true,
       parkState: "parking",
       parkError: null,
@@ -205,10 +209,13 @@ test("C13 parkMessage records the non-text-content flag for the setup surface", 
     policy: { mode: "C", level: 1 },
     tasks: [],
   });
-  useTeamWorkspaceStore.getState().parkMessage(workspace, "text only", "desk:req-2", false);
+  useTeamWorkspaceStore
+    .getState()
+    .parkMessage(workspace, "text only", "desk:req-2", false, DESK_DEFAULT_ROOM);
   expect(useTeamWorkspaceStore.getState().workspaces[workspace]?.pending).toEqual({
     prompt: "text only",
     requestId: "desk:req-2",
+    room: "main",
     hasNonTextContent: false,
     parkState: "parking",
     parkError: null,

@@ -434,20 +434,19 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * The confirmed parked request whose delivery command never ran: choose(confirm) set its
-   * state to team-ready, but the `deliver:<id>` command is absent. A row whose delivery
-   * command already executed is never exposed again, so re-delivery stays exactly once.
+   * The confirmed parked request still awaiting team delivery in this room. The durable
+   * delivered marker (state 'delivered', written only after a real delivery success) is the
+   * only exclusion, so a crash in any window before the marker still exposes the row and a
+   * retry re-delivers through the stable anchor exactly once.
    */
   const teamReadySnapshot = Effect.fn("TeamService.teamReadySnapshot")(function* (
     workspace: string,
+    room: string,
   ) {
     const rows = yield* sql<{ readonly id: string; readonly body: string; readonly room: string }>`
-      SELECT id, body, room FROM yc_request r
-      WHERE r.workspace = ${workspace} AND r.state = 'team-ready'
-        AND NOT EXISTS (
-          SELECT 1 FROM yc_request d
-          WHERE d.workspace = r.workspace AND d.id = 'deliver:' || r.id)
-      ORDER BY r.rowid DESC LIMIT 1`;
+      SELECT id, body, room FROM yc_request
+      WHERE workspace = ${workspace} AND room = ${room} AND state = 'team-ready'
+      ORDER BY rowid DESC LIMIT 1`;
     const row = rows[0];
     if (row === undefined) return null;
     return requestSnapshot(row);
@@ -611,6 +610,19 @@ const make = Effect.gen(function* () {
           Effect.mapError(toDeskError),
         );
         const hasBreakdown = body.tasks !== undefined;
+        // The parked-request delivery anchor: the post must name an existing same-workspace,
+        // same-room request row still awaiting team delivery. A fresh retry requestId carries
+        // the same anchor, while the delivery identity derives from it (see the message id
+        // below), so sent-at-most-once holds across retries.
+        if (body.deliveryFrom !== undefined) {
+          const parked = yield* store.readRequestState(workspace, body.deliveryFrom);
+          if (parked === undefined || parked.state !== "team-ready" || parked.room !== scope.room) {
+            return yield* deskFailure(
+              "state",
+              `Parked request ${body.deliveryFrom} is not awaiting team delivery in room ${scope.room}.`,
+            );
+          }
+        }
         const record = yield* store.setup(workspace);
         const roster =
           record === undefined || record.mode !== "team" ? null : decodeStoredRoster(record.roster);
@@ -717,6 +729,9 @@ const make = Effect.gen(function* () {
             );
             return yield* Effect.fail(toDeskError(outcome.error));
           }
+          if (body.deliveryFrom !== undefined) {
+            yield* store.markDelivered(workspace, scope.room, body.deliveryFrom);
+          }
           return yield* receipt();
         }
         // Note: simple posts deliver to every resolved recipient, while Scheduler's own
@@ -731,7 +746,12 @@ const make = Effect.gen(function* () {
                   environmentId,
                   workspace,
                   room: scope.room,
-                  message: `post:${input.requestId}`,
+                  // The stable anchor keeps the delivery identity independent of the retry
+                  // requestId, so fresh ids still dedupe through reserve/claim.
+                  message:
+                    body.deliveryFrom === undefined
+                      ? `post:${input.requestId}`
+                      : `post:deliver:${body.deliveryFrom}`,
                   text: body.text,
                   member,
                   attempt: 1,
@@ -761,11 +781,18 @@ const make = Effect.gen(function* () {
                 recipients,
               })
               .pipe(Effect.asVoid);
-        yield* delivery.pipe(
-          Effect.catch(() =>
-            Effect.logWarning("Team post recorded but delivery failed; recovery will reconcile."),
-          ),
-        );
+        if (body.deliveryFrom === undefined) {
+          yield* delivery.pipe(
+            Effect.catch(() =>
+              Effect.logWarning("Team post recorded but delivery failed; recovery will reconcile."),
+            ),
+          );
+        } else {
+          // A parked-request delivery must never fake success: the failure propagates, the
+          // row stays team-ready, and the client's deliveryPending banner stays retryable.
+          yield* delivery.pipe(Effect.mapError(toDeskError));
+          yield* store.markDelivered(workspace, scope.room, body.deliveryFrom);
+        }
         return yield* receipt();
       }
       case "assign": {
@@ -1188,7 +1215,8 @@ const make = Effect.gen(function* () {
       // Only an unconfigured workspace holds genuinely parked requests: posts recorded in
       // team/solo mode were delivered through their own path and are never re-decisioned.
       const pending = record.mode === "new" ? yield* pendingSnapshot(workspace) : null;
-      const readyToDeliver = record.mode === "team" ? yield* teamReadySnapshot(workspace) : null;
+      const readyToDeliver =
+        record.mode === "team" ? yield* teamReadySnapshot(workspace, input.room) : null;
       return {
         projectId: input.projectId,
         room: input.room,
