@@ -3,6 +3,9 @@ import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { WebSocket } from "@effect/platform-node/NodeWS";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Bind an isolated WebSocket negotiation fixture.
 import * as NodeHttp from "node:http";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Windows directory aliases use junctions without elevated privileges.
+import * as NodeFSP from "node:fs/promises";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -5403,7 +5406,11 @@ it.effect("getWorktreeThreadIds finds a thread that stores a symlink alias of th
     const worktree = `${tmp}/feature`;
     const alias = `${tmp}/feature-alias`;
     yield* fileSystem.makeDirectory(worktree);
-    yield* fileSystem.symlink(worktree, alias);
+    if ((yield* HostProcess.Platform) === "win32") {
+      yield* Effect.promise(() => NodeFSP.symlink(worktree, alias, "junction"));
+    } else {
+      yield* fileSystem.symlink(worktree, alias);
+    }
     const aliasOwnerId = ThreadId.make("thread:worktree-alias-owner");
     yield* seedOmittableShellThread({
       id: aliasOwnerId,

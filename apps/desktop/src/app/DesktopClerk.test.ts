@@ -102,7 +102,7 @@ const layerDesktopClerk = (
   return DesktopClerk.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
-        NodePathLayer.layerPosix,
+        NodePathLayer.layer,
         Layer.succeed(DesktopEnvironment.DesktopEnvironment, environment),
         Layer.succeed(ElectronApp.ElectronApp, electronApp),
         Layer.succeed(ElectronShell.ElectronShell, shell),
@@ -124,19 +124,19 @@ describe("DesktopClerk", () => {
       name: "packaged macOS",
       isDevelopment: false,
       platform: "darwin" as const,
-      userData: "/tmp/app-data/yc-desk",
+      userData: NodePath.join("/tmp/app-data", "yc-desk"),
     },
     {
       name: "packaged Windows",
       isDevelopment: false,
       platform: "win32" as const,
-      userData: "/tmp/app-data/yc-desk",
+      userData: NodePath.join("/tmp/app-data", "yc-desk"),
     },
     {
       name: "development",
       isDevelopment: true,
       platform: "win32" as const,
-      userData: "/tmp/app-data/yc-desk-dev",
+      userData: NodePath.join("/tmp/app-data", "yc-desk-dev"),
     },
   ])(
     "creates the bridge before startup can yield to the event loop ($name)",
@@ -280,7 +280,7 @@ describe("DesktopClerk", () => {
 
         assert.isTrue(Exit.hasInterrupts(exit));
         assert.deepEqual(events, [
-          "setPath:userData:/tmp/app-data/yc-desk",
+          "setPath:userData:" + NodePath.join("/tmp/app-data", "yc-desk"),
           "requestSingleInstanceLock",
           "quit",
         ]);

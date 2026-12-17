@@ -4,6 +4,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 
 import { compareSemverVersions } from "@t3tools/shared/semver";
+import * as Context from "effect/Context";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -102,16 +103,27 @@ const SSH_LAUNCH_LOCK_WAIT = Duration.seconds(10);
 const SSH_LAUNCH_LOCK_HOLD = Duration.minutes(2);
 
 // The SSH launch script in packages/ssh starts exactly this command line.
-const isSshLaunchedServe = (pid: number) =>
-  Effect.tryPromise({
-    try: () => execFile("ps", ["-ww", "-o", "args=", "-p", String(pid)]),
+export const ReadProcessArgs = Context.Reference<(pid: number) => Promise<string>>(
+  "desktop/ReadProcessArgs",
+  {
+    defaultValue: () => async (pid) =>
+      (await execFile("ps", ["-ww", "-o", "args=", "-p", String(pid)])).stdout,
+  },
+);
+const isSshLaunchedServe = Effect.fn("DesktopHomeOwner.isSshLaunchedServe")(function* (
+  pid: number,
+) {
+  const read = yield* ReadProcessArgs;
+  return yield* Effect.tryPromise({
+    try: () => read(pid),
     catch: () => undefined,
   }).pipe(
     Effect.match({
       onFailure: () => false,
-      onSuccess: ({ stdout }) => / serve --host 127\.0\.0\.1 --port \d/u.test(stdout),
+      onSuccess: (stdout) => / serve --host 127\.0\.0\.1 --port \d/u.test(stdout),
     }),
   );
+});
 
 /**
  * A server that a T3 Code app on another machine launched over SSH, recorded as `managed`

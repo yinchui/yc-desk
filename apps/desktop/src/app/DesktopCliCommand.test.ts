@@ -1,3 +1,5 @@
+import * as NodePath from "@effect/platform-node/NodePath";
+import * as Layer from "effect/Layer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -107,7 +109,55 @@ const fakePowerShell = (initial: string, inherited: Record<string, string> = {})
   return { registry, spawner };
 };
 
-it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
+// Windows does not grant unprivileged file symlinks. Keep real files and
+// exclusive creation, and emulate POSIX readlink for these Linux-only fixtures.
+const linuxFixture = Layer.effect(
+  FileSystem.FileSystem,
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const links = new Map<string, string>();
+    return FileSystem.FileSystem.of({
+      ...fs,
+      makeTempDirectoryScoped: () =>
+        fs
+          .makeTempDirectoryScoped({ directory: process.cwd() })
+          .pipe(Effect.map((dir) => dir.slice(2).replaceAll("\\", "/"))),
+      symlink: (target, path) =>
+        Effect.gen(function* () {
+          if (yield* fs.exists(target)) yield* fs.link(target, path);
+          else yield* fs.writeFileString(path, "", { flag: "wx" });
+          links.set(path, target);
+        }),
+      realPath: (path) => fs.realPath(links.get(path) ?? path),
+      remove: (path, options) =>
+        fs.remove(path, options).pipe(Effect.tap(() => Effect.sync(() => links.delete(path)))),
+      readLink: (path) =>
+        Effect.gen(function* () {
+          const target = links.get(path);
+          if (target !== undefined && (yield* fs.exists(path))) return target;
+          return yield* fs.readLink(path);
+        }),
+      rename: (from, to) =>
+        fs.rename(from, to).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              const target = links.get(from);
+              links.delete(from);
+              if (target !== undefined) links.set(to, target);
+            }),
+          ),
+        ),
+    });
+  }),
+).pipe(Layer.provide(NodeServices.layer));
+const cliFixture = Layer.unwrap(
+  Effect.map(HostProcess.Platform, (platform) =>
+    platform === "win32"
+      ? Layer.mergeAll(NodeServices.layer, NodePath.layerPosix, linuxFixture)
+      : NodeServices.layer,
+  ),
+);
+it.layer(cliFixture)("DesktopCliCommand", (it) => {
   it.effect("links the launcher onto PATH and removes only that link", () =>
     Effect.gen(function* () {
       const env: NodeJS.ProcessEnv = { PATH: "", SHELL: "/bin/zsh" };

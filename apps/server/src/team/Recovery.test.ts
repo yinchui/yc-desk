@@ -439,7 +439,7 @@ it.effect("B11 重复暂停与重复取消幂等", () => {
   );
 });
 
-it.effect("B11 取消未运行任务返回 not-running 而非 terminal", () => {
+it.effect("B11 取消排队任务落库为 stopped 且不发送中断", () => {
   const state = makeFakeState();
   const provide = makeProvide(state);
   return provide(
@@ -449,7 +449,10 @@ it.effect("B11 取消未运行任务返回 not-running 而非 terminal", () => {
       yield* store.createTasks(SCOPE, [newTask()]);
 
       const cancelled = yield* recovery.cancel({ ...recoveryScope(), taskId: "a" });
-      assert.equal(cancelled.kind, "not-running");
+      assert.equal(cancelled.kind, "terminal");
+      const stopped = yield* store.readTask(SCOPE, "a");
+      assert.equal(stopped.state, "failed");
+      assert.equal(stopped.error, "stopped");
       assert.equal(state.interruptCalls.length, 0);
     }),
   );

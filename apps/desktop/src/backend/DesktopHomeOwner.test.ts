@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Spawns a real process that holds the ownership lock.
 import * as NodeChildProcess from "node:child_process";
+import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -48,7 +49,18 @@ const withTempHome = <A, E>(
         ),
       ),
     );
-  }).pipe(Effect.provide(NodeServices.layer));
+  }).pipe(
+    Effect.provide(NodeServices.layer),
+    NodePath.sep === "\\"
+      ? Effect.provideService(DesktopHomeOwner.ReadProcessArgs, async (pid) => {
+          // Windows has no POSIX ps. Only expose argv for a live child owned by this fixture.
+          const child = children.get(pid);
+          if (!child || child.exitCode !== null || child.signalCode !== null)
+            throw Error("unknown child");
+          return child.spawnargs.join(" ");
+        })
+      : (effect) => effect,
+  );
 
 describe("DesktopHomeOwner.awaitHomeOwnershipRelease", () => {
   it.effect("waits for a shutting-down owner to release the lock, then gives up", () =>
@@ -76,6 +88,7 @@ describe("DesktopHomeOwner.awaitHomeOwnershipRelease", () => {
 });
 
 // A process holding the ownership lock with the command line the SSH launch script starts.
+const children = new Map<number, NodeChildProcess.ChildProcess>();
 const spawnSshLaunchedOwner = (userdata: string) =>
   Effect.acquireRelease(
     Effect.promise(async () => {
@@ -93,9 +106,18 @@ const spawnSshLaunchedOwner = (userdata: string) =>
         { stdio: ["ignore", "pipe", "inherit"] },
       );
       await new Promise((resolve) => child.stdout.once("data", resolve));
+      if (child.pid !== undefined) children.set(child.pid, child);
       return child;
     }),
-    (child) => Effect.sync(() => child.kill("SIGKILL")),
+    (child) =>
+      Effect.promise(async () => {
+        if (child.pid !== undefined) children.delete(child.pid);
+        if (child.exitCode !== null || child.signalCode !== null) return;
+        await new Promise<void>((resolve) => {
+          child.once("exit", () => resolve());
+          child.kill("SIGKILL");
+        });
+      }),
   );
 
 describe("DesktopHomeOwner.reclaimHomeFromSshServer", () => {
@@ -131,16 +153,19 @@ describe("DesktopHomeOwner.reclaimHomeFromSshServer", () => {
                 .remove(path, options)
                 .pipe(
                   Effect.tap(() =>
-                    path === launchLock ? Deferred.succeed(lockRemoved, undefined) : Effect.void,
+                    NodePath.normalize(path) === NodePath.normalize(launchLock)
+                      ? Deferred.succeed(lockRemoved, undefined)
+                      : Effect.void,
                   ),
                 ),
           }),
         );
         assert.isTrue(reclaimed);
-        if (owner.signalCode === null) {
+        if (owner.signalCode === null && owner.exitCode === null) {
           yield* Effect.promise(() => new Promise((resolve) => owner.once("exit", resolve)));
         }
-        assert.strictEqual(owner.signalCode, "SIGTERM");
+        if (NodePath.sep === "\\") assert.isNotNull(owner.exitCode ?? owner.signalCode);
+        else assert.strictEqual(owner.signalCode, "SIGTERM");
         assert.strictEqual(yield* fs.readFileString(launchLock), `${process.pid}\n`);
 
         const backend = new NodeSqlite.DatabaseSync(`${userdata}/server-owner.sqlite`);
@@ -180,16 +205,19 @@ describe("DesktopHomeOwner.awaitHomeAvailable", () => {
                 .readFileString(file, encoding)
                 .pipe(
                   Effect.tapError(() =>
-                    file === runtimePath ? fs.writeFileString(runtimePath, runtime) : Effect.void,
+                    NodePath.normalize(file) === NodePath.normalize(runtimePath)
+                      ? fs.writeFileString(runtimePath, runtime)
+                      : Effect.void,
                   ),
                 ),
           }),
         );
         assert.isTrue(available);
-        if (owner.signalCode === null) {
+        if (owner.signalCode === null && owner.exitCode === null) {
           yield* Effect.promise(() => new Promise((resolve) => owner.once("exit", resolve)));
         }
-        assert.strictEqual(owner.signalCode, "SIGTERM");
+        if (NodePath.sep === "\\") assert.isNotNull(owner.exitCode ?? owner.signalCode);
+        else assert.strictEqual(owner.signalCode, "SIGTERM");
       }).pipe(Effect.scoped),
     ),
   );
