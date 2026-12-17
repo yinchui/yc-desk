@@ -1,20 +1,39 @@
-import { useAtomValue } from "@effect/atom-react";
-import { PanelLeftCloseIcon, PanelLeftIcon, PauseIcon, UsersIcon, XIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import {
+  AtSignIcon,
+  BotIcon,
+  PanelLeftCloseIcon,
+  PanelLeftIcon,
+  PauseIcon,
+  PlayIcon,
+  UsersIcon,
+  XIcon,
+} from "lucide-react";
 import { T, useGT } from "gt-react";
+import { useEffect, useRef, useState } from "react";
 
-import type { DeskEvent, DeskPostBody, EnvironmentId, ProjectId, Roster } from "@t3tools/contracts";
-import { AsyncResult } from "effect/reactivity";
+import type {
+  DeskAction,
+  DeskCommand,
+  DeskPolicySnapshot,
+  DeskTaskSnapshot,
+  EnvironmentId,
+  ProjectId,
+  Roster,
+} from "@t3tools/contracts";
 import { Button } from "~/components/ui/button";
 import { Textarea } from "~/components/ui/textarea";
 import { cn } from "~/lib/utils";
-import { serverEnvironment } from "~/state/server";
+import type { serverEnvironment } from "~/state/server";
 
 import {
+  newDeskRequestId,
+  teamWorkspaceKey,
+  useTeamWorkspaceStore,
   type DeskCandidate,
   type DeskCandidateAvailability,
   type DeskCommandOutcome,
 } from "./SetupView";
+import TeamConversation from "./TeamConversation";
 
 export type TeamShellProps = {
   readonly environmentId: EnvironmentId;
@@ -26,10 +45,24 @@ export type TeamShellProps = {
   readonly candidates: ReadonlyArray<DeskCandidate>;
   /** The live DeskEvent stream for this workspace room, as the C12 subscription family. */
   readonly deskEventsAtom: typeof serverEnvironment.deskEvents;
-  readonly deskPost: (body: DeskPostBody) => Promise<DeskCommandOutcome>;
-  readonly onSwitchSolo: () => void;
+  /** The room's task snapshot: the stop controls read id/attempt from it. */
+  readonly tasks: ReadonlyArray<DeskTaskSnapshot>;
+  /** The current authorization scope; changes apply only after a successful receipt. */
+  readonly policy: DeskPolicySnapshot;
+  readonly paused: boolean;
+  /**
+   * Runs one desk command for this workspace room with an explicit idempotent requestId.
+   * Every control (post, policy, stop, resume, choose) goes through this one runner.
+   */
+  readonly deskRun: (
+    action: DeskAction,
+    body: DeskCommand["body"],
+    requestId: string,
+  ) => Promise<DeskCommandOutcome>;
   readonly onReconfigure: () => void;
 };
+
+const ACTIVE_TASK_STATES: ReadonlySet<string> = new Set(["claimed", "running", "stopping"]);
 
 function availabilityIcon(availability: DeskCandidateAvailability) {
   switch (availability) {
@@ -53,135 +86,136 @@ function availabilityLabel(availability: DeskCandidateAvailability) {
   }
 }
 
-type EventRow =
-  | { readonly kind: "message"; readonly id: string; readonly by: string; readonly text: string }
-  | {
-      readonly kind: "handoff";
-      readonly id: string;
-      readonly from: string;
-      readonly to: string;
-      readonly text: string;
-    }
-  | { readonly kind: "notice"; readonly id: string; readonly label: string };
-
-function eventRow(event: DeskEvent): EventRow | null {
-  const body =
-    typeof event.body === "object" && event.body !== null && !Array.isArray(event.body)
-      ? (event.body as Record<string, unknown>)
-      : null;
-  if (body === null) return null;
-  switch (body.type) {
-    case "delivery":
-      return typeof body.text === "string"
-        ? { kind: "message", id: event.id, by: "user", text: body.text }
-        : null;
-    case "handoff":
-      return {
-        kind: "handoff",
-        id: event.id,
-        from: typeof body.sender === "string" ? body.sender : "",
-        to: typeof body.target === "string" ? body.target : "",
-        text: typeof body.text === "string" ? body.text : "",
-      };
-    case "pause":
-      return { kind: "notice", id: event.id, label: "pause" };
-    case "summary":
-      return { kind: "notice", id: event.id, label: "summary" };
-    case "assign":
-      return { kind: "notice", id: event.id, label: "assign" };
-    case "thread-archived":
-      return { kind: "notice", id: event.id, label: "archived" };
-    default:
-      return null;
-  }
-}
-
-function noticeLabel(kind: string) {
-  switch (kind) {
-    case "pause":
-      return <T>Team paused</T>;
-    case "summary":
-      return <T>All tasks accepted</T>;
-    case "assign":
-      return <T>Task reassigned</T>;
-    case "archived":
-      return <T>Member thread archived</T>;
-    default:
-      return null;
-  }
-}
-
 export default function TeamShell(props: TeamShellProps) {
   const gt = useGT();
+  const workspace = teamWorkspaceKey(props.environmentId, props.projectId);
   const [panelExpanded, setPanelExpanded] = useState(true);
   const [draftText, setDraftText] = useState("");
+  const [tags, setTags] = useState<ReadonlyArray<string>>([]);
+  const [autoRoute, setAutoRoute] = useState(true);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [sending, setSending] = useState(false);
   // Synchronous in-flight latch: two Enter presses in one frame must not double-post.
   const sendingRef = useRef(false);
+  // One idempotent requestId per draft: Enter and the Send button share it, and a retry
+  // after a failure reuses it, so the server replays instead of double-delivering.
+  const draftRequestIdRef = useRef<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [highlightedMemberId, setHighlightedMemberId] = useState<string | null>(null);
   const toggleRef = useRef<HTMLButtonElement | null>(null);
+  const memberRefs = useRef(new Map<string, HTMLLIElement>());
 
-  // The C12 subscription atom exposes the newest event of the replay; the shell keeps
-  // the conversation in order. `cursor` re-subscribes from the last contiguous seq when a
-  // batched render skipped events; `key` only distinguishes the client-side subscription
-  // (the server drops unknown cursor fields when decoding).
-  const [cursor, setCursor] = useState<{ readonly after: number; readonly attempt: number }>({
-    after: 0,
-    attempt: 0,
-  });
-  const [events, setEvents] = useState<ReadonlyArray<DeskEvent>>([]);
-  const lastSeqRef = useRef(0);
-  const gapHandledRef = useRef<{ readonly after: number; readonly attempt: number } | null>(null);
-  const eventsResult = useAtomValue(
-    props.deskEventsAtom({
-      environmentId: props.environmentId,
-      input: {
-        projectId: props.projectId,
-        room: props.room,
-        after: cursor.after,
-        ...(cursor.attempt > 0 ? { key: cursor.attempt } : {}),
-      } as Parameters<typeof props.deskEventsAtom>[0]["input"],
-    }),
-  );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- accumulates the desk event stream into the conversation and re-subscribes from the last seq when a batched render skipped events
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- scrolls the located member into view in the left panel after a timeline click
   useEffect(() => {
-    // A live subscription keeps `waiting: true` between events; the value is already settled.
-    if (!AsyncResult.isSuccess(eventsResult)) return;
-    const event = eventsResult.value;
-    if (event.seq <= lastSeqRef.current) return;
-    if (event.seq > lastSeqRef.current + 1) {
-      const handled = gapHandledRef.current;
-      if (handled !== null && handled.after === lastSeqRef.current) return;
-      gapHandledRef.current = { after: lastSeqRef.current, attempt: cursor.attempt };
-      setCursor({ after: lastSeqRef.current, attempt: cursor.attempt + 1 });
-      return;
+    if (highlightedMemberId === null) return;
+    memberRefs.current.get(highlightedMemberId)?.scrollIntoView({ block: "nearest" });
+  }, [highlightedMemberId]);
+
+  const setDraft = (value: string) => {
+    setDraftText(value);
+    if (value.trim() === "") {
+      draftRequestIdRef.current = null;
+    } else if (draftRequestIdRef.current === null) {
+      draftRequestIdRef.current = newDeskRequestId();
     }
-    gapHandledRef.current = null;
-    lastSeqRef.current = event.seq;
-    setEvents((previous) => [...previous, event]);
-  }, [eventsResult, cursor]);
-  const eventsWaiting = !AsyncResult.isSuccess(eventsResult) && events.length === 0;
-  const rows = events.map(eventRow).filter((row) => row !== null);
+  };
+
+  const addTag = (memberId: string) => {
+    setTags((current) => (current.includes(memberId) ? current : [...current, memberId]));
+    setPickerOpen(false);
+  };
+
+  const removeTag = (memberId: string) =>
+    setTags((current) => current.filter((id) => id !== memberId));
+
+  const canSend = draftText.trim() !== "" && (autoRoute || tags.length > 0);
+
+  const submit = async () => {
+    if (draftText.trim() === "" || !canSend || sending || sendingRef.current) return;
+    sendingRef.current = true;
+    setSending(true);
+    setError(null);
+    const requestId = draftRequestIdRef.current ?? newDeskRequestId();
+    const outcome = await props.deskRun(
+      "post",
+      { text: draftText.trim(), to: tags, auto: autoRoute },
+      requestId,
+    );
+    sendingRef.current = false;
+    setSending(false);
+    if (outcome.ok) {
+      setDraft("");
+      setTags([]);
+    } else {
+      setError(outcome.message);
+    }
+  };
+
+  const switchPolicy = async () => {
+    const next = props.policy.mode === "B" ? "C" : "B";
+    setError(null);
+    const outcome = await props.deskRun("policy", { mode: next }, newDeskRequestId());
+    if (outcome.ok) {
+      // Only a receipt updates the displayed scope; a failure leaves the old mode in place.
+      useTeamWorkspaceStore
+        .getState()
+        .setPolicy(workspace, { mode: next, level: props.policy.level });
+    } else {
+      setError(outcome.message);
+    }
+  };
+
+  const stopMember = async (task: DeskTaskSnapshot, memberName: string) => {
+    setError(null);
+    const outcome = await props.deskRun(
+      "stop",
+      { taskId: task.id, attempt: task.attempt },
+      newDeskRequestId(),
+    );
+    if (outcome.ok) {
+      useTeamWorkspaceStore.getState().setTaskState(workspace, task.id, "stopping");
+    } else {
+      setError(`${memberName}: ${outcome.message}`);
+    }
+  };
+
+  const pauseTeam = async () => {
+    setError(null);
+    const outcome = await props.deskRun("stop", {}, newDeskRequestId());
+    if (outcome.ok) {
+      useTeamWorkspaceStore.getState().setPaused(workspace, true);
+    } else {
+      setError(outcome.message);
+    }
+  };
+
+  const resumeTeam = async () => {
+    setError(null);
+    const outcome = await props.deskRun("resume", {}, newDeskRequestId());
+    if (outcome.ok) {
+      useTeamWorkspaceStore.getState().setPaused(workspace, false);
+    } else {
+      setError(outcome.message);
+    }
+  };
+
+  const switchSolo = async () => {
+    setError(null);
+    const outcome = await props.deskRun("choose", { choice: "skip" }, newDeskRequestId());
+    if (outcome.ok) {
+      const state = useTeamWorkspaceStore.getState();
+      state.adoptMode(workspace, "solo", outcome.revision);
+      // decide(skip) consumed the pending request server-side; the client mirrors that.
+      state.clearPending(workspace);
+    } else {
+      setError(outcome.message);
+    }
+  };
+
   const collapsePanel = () => {
     setPanelExpanded(false);
     // Focus returns to the toggle that stays mounted in the conversation header.
     toggleRef.current?.focus();
-  };
-
-  const submit = async () => {
-    const text = draftText.trim();
-    if (text === "" || sending || sendingRef.current) return;
-    sendingRef.current = true;
-    setSending(true);
-    setError(null);
-    const outcome = await props.deskPost({ text, to: [], auto: true });
-    sendingRef.current = false;
-    setSending(false);
-    if (outcome.ok) {
-      setDraftText("");
-    } else {
-      setError(outcome.message);
-    }
   };
 
   return (
@@ -222,10 +256,23 @@ export default function TeamShell(props: TeamShellProps) {
               const candidate =
                 props.candidates.find((entry) => entry.instanceId === member.instance) ?? null;
               const ready = candidate?.availability === "ready";
+              const activeTask =
+                props.tasks.find(
+                  (task) => task.member === member.id && ACTIVE_TASK_STATES.has(task.state),
+                ) ?? null;
               return (
                 <li
                   key={member.id}
-                  className="rounded-xl border border-border bg-background/60 px-3 py-2"
+                  ref={(node) => {
+                    if (node === null) memberRefs.current.delete(member.id);
+                    else memberRefs.current.set(member.id, node);
+                  }}
+                  data-member-id={member.id}
+                  data-highlighted={highlightedMemberId === member.id ? "true" : "false"}
+                  className={cn(
+                    "rounded-xl border border-border bg-background/60 px-3 py-2",
+                    highlightedMemberId === member.id && "ring-2 ring-ring",
+                  )}
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="truncate text-sm font-medium text-foreground">
@@ -241,31 +288,43 @@ export default function TeamShell(props: TeamShellProps) {
                   <p className="truncate text-xs text-muted-foreground">
                     {candidate?.name ?? member.instance} · {member.model}
                   </p>
-                  <p
-                    className={cn(
-                      "mt-1 flex items-center gap-1.5 text-xs text-muted-foreground",
-                      ready && "sr-only",
+                  <div className="mt-1 flex items-center justify-between gap-2">
+                    <p
+                      className={cn(
+                        "flex items-center gap-1.5 text-xs text-muted-foreground",
+                        ready && "sr-only",
+                      )}
+                    >
+                      {candidate === null ? (
+                        <>
+                          <PauseIcon className="size-3.5 shrink-0" aria-hidden="true" />
+                          <T>Agent not installed</T>
+                        </>
+                      ) : (
+                        <>
+                          {availabilityIcon(candidate.availability)}
+                          {availabilityLabel(candidate.availability)}
+                        </>
+                      )}
+                    </p>
+                    {activeTask === null ? null : (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        aria-label={gt`Stop ${member.name}`}
+                        onClick={() => void stopMember(activeTask, member.name)}
+                      >
+                        <T>Stop</T>
+                      </Button>
                     )}
-                  >
-                    {candidate === null ? (
-                      <>
-                        <PauseIcon className="size-3.5 shrink-0" aria-hidden="true" />
-                        <T>Agent not installed</T>
-                      </>
-                    ) : (
-                      <>
-                        {availabilityIcon(candidate.availability)}
-                        {availabilityLabel(candidate.availability)}
-                      </>
-                    )}
-                  </p>
+                  </div>
                 </li>
               );
             })}
           </ul>
         </div>
         <div className="mt-auto flex flex-col gap-2 border-t border-border pt-3">
-          <Button variant="outline" size="sm" onClick={props.onSwitchSolo}>
+          <Button variant="outline" size="sm" onClick={() => void switchSolo()}>
             <T>Switch to single-player</T>
           </Button>
           <Button variant="ghost" size="sm" onClick={props.onReconfigure}>
@@ -298,51 +357,19 @@ export default function TeamShell(props: TeamShellProps) {
           </h1>
         </header>
 
-        <div className="flex min-h-0 flex-1 justify-center overflow-y-auto scrollbar-gutter-both">
-          <div
-            role="log"
-            aria-label={gt`Team conversation`}
-            aria-live="polite"
-            className="flex w-full max-w-[900px] flex-col gap-3 px-6 py-6"
-          >
-            {eventsWaiting ? (
-              <p className="text-sm text-muted-foreground">
-                <T>Loading messages…</T>
-              </p>
-            ) : rows.length === 0 ? (
-              <p className="text-sm text-muted-foreground">
-                <T>No messages yet.</T>
-              </p>
-            ) : (
-              rows.map((row) => (
-                <div key={row.id}>
-                  {row.kind === "message" ? (
-                    <div className="flex flex-col gap-1">
-                      <p className="text-xs font-medium text-muted-foreground">
-                        <T>You</T>
-                      </p>
-                      <p className="whitespace-pre-wrap break-words rounded-xl border border-border bg-card px-4 py-3 text-sm text-foreground">
-                        {row.text}
-                      </p>
-                    </div>
-                  ) : row.kind === "handoff" ? (
-                    <div className="flex flex-col gap-1">
-                      <p className="text-xs font-medium text-muted-foreground">
-                        {row.from} → {row.to}
-                      </p>
-                      <p className="whitespace-pre-wrap break-words rounded-xl border border-border bg-card px-4 py-3 text-sm text-foreground">
-                        {row.text}
-                      </p>
-                    </div>
-                  ) : (
-                    <p className="flex items-center gap-2 text-xs text-muted-foreground">
-                      <PauseIcon className="size-3.5" aria-hidden="true" />
-                      {noticeLabel(row.label)}
-                    </p>
-                  )}
-                </div>
-              ))
-            )}
+        <div className="flex min-h-0 flex-1 justify-center">
+          <div className="flex w-full max-w-[900px] flex-col">
+            <TeamConversation
+              key={props.projectId}
+              environmentId={props.environmentId}
+              projectId={props.projectId}
+              room={props.room}
+              roster={props.roster}
+              tasks={props.tasks}
+              deskEventsAtom={props.deskEventsAtom}
+              highlightedMemberId={highlightedMemberId}
+              onLocateMember={setHighlightedMemberId}
+            />
           </div>
         </div>
 
@@ -354,25 +381,145 @@ export default function TeamShell(props: TeamShellProps) {
               void submit();
             }}
           >
-            <Textarea
-              aria-label={gt`Message the team`}
-              value={draftText}
-              disabled={sending}
-              onChange={(event) => setDraftText(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
-                  event.preventDefault();
-                  void submit();
-                }
-              }}
-            />
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-xs text-muted-foreground">
-                <T>Smart routing picks the members.</T>
-              </p>
-              <Button type="submit" disabled={sending || draftText.trim() === ""}>
-                <T>Send</T>
-              </Button>
+            {tags.length === 0 ? null : (
+              <ul aria-label={gt`Recipients`} className="flex flex-wrap items-center gap-1.5">
+                {tags.map((memberId) => {
+                  const member = props.roster.members.find((entry) => entry.id === memberId);
+                  const name = member?.name ?? memberId;
+                  return (
+                    <li
+                      key={memberId}
+                      data-member-tag={memberId}
+                      className="flex items-center gap-1 rounded-full border border-border bg-background px-2 py-0.5 text-xs text-foreground"
+                    >
+                      <AtSignIcon className="size-3" aria-hidden="true" />
+                      <span>{name}</span>
+                      <button
+                        type="button"
+                        aria-label={gt`Remove ${name}`}
+                        className="rounded-full hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                        onClick={() => removeTag(memberId)}
+                      >
+                        <XIcon className="size-3" aria-hidden="true" />
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+            <div className="relative">
+              <Textarea
+                aria-label={gt`Message the team`}
+                value={draftText}
+                disabled={sending}
+                onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.shiftKey) {
+                    event.preventDefault();
+                    void submit();
+                  }
+                }}
+              />
+              {pickerOpen ? (
+                <div
+                  role="group"
+                  aria-label={gt`Mention members`}
+                  className="absolute inset-x-0 bottom-full z-10 mb-1 flex max-h-56 flex-col gap-1 overflow-y-auto rounded-xl border border-border bg-card p-2 shadow-lg"
+                >
+                  {props.roster.members.map((member) => (
+                    <button
+                      key={member.id}
+                      type="button"
+                      aria-label={gt`Mention ${member.name}`}
+                      disabled={tags.includes(member.id)}
+                      onClick={() => addTag(member.id)}
+                      className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-sm text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-60"
+                    >
+                      <span>{member.name}</span>
+                      <span className="text-xs text-muted-foreground">{member.role}</span>
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  aria-label={gt`Mention members`}
+                  aria-expanded={pickerOpen}
+                  onClick={() => setPickerOpen((current) => !current)}
+                >
+                  <AtSignIcon className="size-3.5" aria-hidden="true" />
+                  <T>Mention</T>
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  aria-pressed={autoRoute}
+                  aria-label={autoRoute ? gt`Smart routing on` : gt`Manual routing`}
+                  onClick={() => setAutoRoute((current) => !current)}
+                >
+                  <BotIcon className="size-3.5" aria-hidden="true" />
+                  {autoRoute ? <T>Smart routing</T> : <T>Manual routing</T>}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  aria-label={
+                    props.policy.mode === "B" ? gt`Switch to mode C` : gt`Switch to mode B`
+                  }
+                  onClick={() => void switchPolicy()}
+                >
+                  {props.policy.mode === "B" ? (
+                    <T>Mode B · full autonomy</T>
+                  ) : (
+                    <T>Mode C · level</T>
+                  )}
+                  {props.policy.mode === "C" ? ` ${props.policy.level}` : null}
+                </Button>
+                {props.paused ? (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    aria-label={gt`Resume team`}
+                    onClick={() => void resumeTeam()}
+                  >
+                    <PlayIcon className="size-3.5" aria-hidden="true" />
+                    <T>Resume team</T>
+                  </Button>
+                ) : (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    aria-label={gt`Pause team`}
+                    onClick={() => void pauseTeam()}
+                  >
+                    <PauseIcon className="size-3.5" aria-hidden="true" />
+                    <T>Pause team</T>
+                  </Button>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <p className="text-xs text-muted-foreground">
+                  {!autoRoute && tags.length === 0 ? (
+                    <T>Select a member or enable smart routing.</T>
+                  ) : autoRoute ? (
+                    <T>Smart routing picks the members.</T>
+                  ) : (
+                    <T>Sends to the selected members.</T>
+                  )}
+                </p>
+                <Button type="submit" disabled={sending || !canSend}>
+                  <T>Send</T>
+                </Button>
+              </div>
             </div>
             {error === null ? null : (
               <p role="alert" className="text-sm text-destructive">

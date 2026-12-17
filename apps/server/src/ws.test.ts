@@ -46,6 +46,7 @@ import {
   RunId,
   WS_METHODS,
   WsDeskCommandRpc,
+  WsDeskSetupRpc,
   WsDeskSubscribeRpc,
   WsRpcGroup,
   WsServerRefreshProvidersRpc,
@@ -7053,7 +7054,7 @@ it.effect("vcs.refreshStatus omits the full status payload when omitResult is tr
 
 // ── C12: local desk RPC, team service, event replay ──────────────────────────
 
-const deskRpcs = RpcGroup.make(WsDeskCommandRpc, WsDeskSubscribeRpc).middleware(
+const deskRpcs = RpcGroup.make(WsDeskCommandRpc, WsDeskSubscribeRpc, WsDeskSetupRpc).middleware(
   RpcScopeAuthorization,
 );
 
@@ -7552,6 +7553,165 @@ it.effect("C12 首次订阅期间新增事件恰好投递一次且断线续传",
     const next = Array.from(yield* resumed)[0]!;
     assert.strictEqual(next.id, "post:live-2");
     assert.strictEqual(next.seq, 6);
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
+// ── C14: setup snapshot rehydration, parked-post delivery, switch-to-solo ──────────────
+
+it.effect("C14 deskSetup 快照还原工作区：模式、名单、待发、策略、暂停与任务", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const state = makeDeskFakeState();
+    const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
+    yield* seedDeskWorkspace(workspaceA, "new", ["m1", "m2"], 3);
+    // A still-pending request parks until the user decides again after a reload.
+    yield* sql`
+      INSERT INTO yc_request (workspace, room, id, body, state)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'parked-1',
+        ${JSON.stringify({ text: "Parked prompt", to: [], auto: true })}, 'pending')`;
+    yield* sql`
+      INSERT INTO yc_task (workspace, room, id, revision, body)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'task:t1', 0, ${deskTaskJson("T1", "m1", "running")})`;
+    yield* sql`
+      UPDATE yc_workspace SET policy = ${JSON.stringify({
+        version: 2,
+        mode: "B",
+        level: 2,
+        restrictions: { runtimeMode: null, tools: [], resourceBounds: null },
+        deadline: null,
+        completionCondition: null,
+      })} WHERE workspace = ${workspaceA}`;
+    // The room pause marker is a stable yc_event row (what Recovery.pause writes).
+    yield* sql`
+      INSERT INTO yc_event (workspace, room, id, body)
+      VALUES (${workspaceA}, ${DESK_ROOM}, 'pause', '{"type":"pause"}')`;
+
+    const snapshot = yield* client[WS_METHODS.deskSetup]({
+      projectId: "desk-project",
+      room: DESK_ROOM,
+    });
+    assert.strictEqual(snapshot.mode, "new");
+    assert.strictEqual(snapshot.revision, 3);
+    assert.strictEqual(snapshot.roster?.members.length, 2);
+    assert.strictEqual(snapshot.pending?.id, "parked-1");
+    assert.strictEqual(snapshot.pending?.prompt, "Parked prompt");
+    assert.strictEqual(snapshot.paused, true);
+    assert.deepEqual(snapshot.policy, { mode: "B", level: 2 });
+    assert.strictEqual(snapshot.tasks.length, 1);
+    assert.deepEqual(snapshot.tasks[0], {
+      id: "t1",
+      title: "T1",
+      member: "m1",
+      deps: [],
+      reviewer: null,
+      files: [],
+      state: "running",
+      attempt: 1,
+      revision: 0,
+      artifact: null,
+      error: null,
+    });
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
+it.effect("C14 未配置工作区返回 new 默认快照，远程会话被拒绝", () =>
+  Effect.gen(function* () {
+    const state = makeDeskFakeState();
+    const remote = yield* makeDeskClient({
+      subject: "one-time-token",
+      scopes: localDeskOptions.scopes,
+      providers: localDeskOptions.providers,
+      projects: localDeskOptions.projects,
+      state,
+    });
+    const denied = yield* remote[WS_METHODS.deskSetup]({
+      projectId: "desk-project",
+      room: DESK_ROOM,
+    }).pipe(Effect.flip);
+    assert.strictEqual((denied as { readonly code?: string }).code, "scope");
+
+    const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    const snapshot = yield* client[WS_METHODS.deskSetup]({
+      projectId: "desk-project",
+      room: DESK_ROOM,
+    });
+    assert.strictEqual(snapshot.mode, "new");
+    assert.strictEqual(snapshot.revision, 0);
+    assert.strictEqual(snapshot.roster, null);
+    assert.strictEqual(snapshot.pending, null);
+    assert.strictEqual(snapshot.paused, false);
+    assert.deepEqual(snapshot.policy, { mode: "C", level: 1 });
+    assert.deepEqual(snapshot.tasks, []);
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
+it.effect("C14 新工作区暂存的投递在确认后仅投递一次且重放不再投递", () =>
+  Effect.gen(function* () {
+    const state = makeDeskFakeState();
+    const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    // No workspace row yet: the first post records the parked request (mode new, no delivery).
+    const park = deskCommandPayload({
+      requestId: "parked-9",
+      body: { text: "Deliver once?", to: ["m1"], auto: false },
+    });
+    const parkReceipt = yield* client[WS_METHODS.deskCommand](park);
+    assert.strictEqual(state.sendCalls, 0);
+    assert.strictEqual(parkReceipt.revision, 0);
+
+    // The user confirms the team; the choose flow consumes the pending request.
+    const confirm = yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "confirm-9",
+        action: "choose",
+        revision: parkReceipt.revision,
+        body: { choice: "confirm", roster: deskRoster(["m1"]) },
+      }),
+    );
+    // Roster-less confirms take the two-step saveRoster + decide path: two revision bumps.
+    assert.strictEqual(confirm.revision, 2);
+
+    // The confirm-time delivery is a fresh command whose id derives from the parked id:
+    // retried confirms replay this receipt instead of re-delivering.
+    const deliver = deskCommandPayload({
+      requestId: "deliver:parked-9",
+      body: { text: "Deliver once?", to: [], auto: true },
+    });
+    const deliveryReceipt = yield* client[WS_METHODS.deskCommand](deliver);
+    assert.strictEqual(deliveryReceipt.revision, 2);
+    assert.strictEqual(state.sendCalls, 1);
+
+    // A further replay never re-delivers.
+    yield* client[WS_METHODS.deskCommand](deliver);
+    assert.strictEqual(state.sendCalls, 1);
+  }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
+);
+
+it.effect("C14 切换到单人模式由服务端持久化并反映在快照中", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const state = makeDeskFakeState();
+    const client = yield* makeDeskClient({ ...localDeskOptions, state });
+    const workspaceA = workspaceKey(DESK_ENV, DESK_PROJECT);
+    yield* seedDeskWorkspace(workspaceA, "team", ["m1"], 1);
+
+    const receipt = yield* client[WS_METHODS.deskCommand](
+      deskCommandPayload({
+        requestId: "solo-1",
+        revision: 1,
+        action: "choose",
+        body: { choice: "skip" },
+      }),
+    );
+    assert.strictEqual(receipt.revision, 2);
+    const record = yield* sql<{ readonly mode: string }>`
+      SELECT mode FROM yc_workspace WHERE workspace = ${workspaceA}`;
+    assert.strictEqual(record[0]?.mode, "solo");
+    const snapshot = yield* client[WS_METHODS.deskSetup]({
+      projectId: "desk-project",
+      room: DESK_ROOM,
+    });
+    assert.strictEqual(snapshot.mode, "solo");
   }).pipe(Effect.provide(layerDeskRpcTest), Effect.scoped),
 );
 

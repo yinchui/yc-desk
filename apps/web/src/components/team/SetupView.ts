@@ -1,4 +1,11 @@
-import type { Roster, ServerProvider, ServerProviderModel } from "@t3tools/contracts";
+import type {
+  DeskPolicySnapshot,
+  DeskSetupSnapshot,
+  DeskTaskSnapshot,
+  Roster,
+  ServerProvider,
+  ServerProviderModel,
+} from "@t3tools/contracts";
 import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 import { randomUUID } from "~/lib/utils";
@@ -241,10 +248,18 @@ export type TeamWorkspaceRecord = {
   readonly roster: Roster | null;
   readonly pending: PendingOriginalMessage | null;
   readonly setupOpen: boolean;
+  /** The room's pause marker, from the snapshot and this client's own stop/resume receipts. */
+  readonly paused: boolean;
+  /** The current authorization scope (default C / level 1); updated only after a receipt. */
+  readonly policy: DeskPolicySnapshot;
+  /** The room's task snapshot: stop controls and the timeline read id/attempt from it. */
+  readonly tasks: ReadonlyArray<DeskTaskSnapshot>;
 };
 
 type TeamWorkspaceStore = {
   readonly workspaces: Readonly<Record<string, TeamWorkspaceRecord>>;
+  /** Rehydrates one workspace from the deskSetup snapshot; never clobbers a live record. */
+  hydrate: (workspace: string, snapshot: DeskSetupSnapshot) => void;
   parkMessage: (
     workspace: string,
     prompt: string,
@@ -256,12 +271,47 @@ type TeamWorkspaceStore = {
   adoptMode: (workspace: string, mode: TeamWorkspaceMode, revision: number) => void;
   saveRoster: (workspace: string, roster: Roster, revision: number) => void;
   clearPending: (workspace: string) => void;
+  setPolicy: (workspace: string, policy: DeskPolicySnapshot) => void;
+  setPaused: (workspace: string, paused: boolean) => void;
+  setTasks: (workspace: string, tasks: ReadonlyArray<DeskTaskSnapshot>) => void;
+  /** Locally marks one task state after a successful stop/resume receipt. */
+  setTaskState: (workspace: string, taskId: string, state: DeskTaskSnapshot["state"]) => void;
 };
 
 const EMPTY_TEAM_WORKSPACES: Readonly<Record<string, TeamWorkspaceRecord>> = {};
+const DEFAULT_DESK_POLICY: DeskPolicySnapshot = { mode: "C", level: 1 };
 
 export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
   workspaces: EMPTY_TEAM_WORKSPACES,
+  hydrate: (workspace, snapshot) =>
+    set((state) => {
+      if (state.workspaces[workspace] !== undefined) return state;
+      return {
+        workspaces: {
+          ...state.workspaces,
+          [workspace]: {
+            mode: snapshot.mode,
+            revision: snapshot.revision,
+            roster: snapshot.roster,
+            pending:
+              snapshot.pending === null
+                ? null
+                : {
+                    // Server-parked requests are text-only by construction; attachments and
+                    // context stay on the single-player draft and are never parked server-side.
+                    prompt: snapshot.pending.prompt,
+                    requestId: snapshot.pending.id,
+                    hasNonTextContent: false,
+                  },
+            // A reloaded parked request re-opens the decision; other modes stay closed.
+            setupOpen: snapshot.pending !== null,
+            paused: snapshot.paused,
+            policy: snapshot.policy,
+            tasks: snapshot.tasks,
+          },
+        },
+      };
+    }),
   parkMessage: (workspace, prompt, requestId, hasNonTextContent) =>
     set((state) => ({
       workspaces: {
@@ -272,6 +322,9 @@ export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
           roster: null,
           pending: { prompt, requestId, hasNonTextContent },
           setupOpen: true,
+          paused: false,
+          policy: DEFAULT_DESK_POLICY,
+          tasks: [],
         },
       },
     })),
@@ -287,6 +340,9 @@ export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
             roster: current?.roster ?? null,
             pending: current?.pending ?? null,
             setupOpen: true,
+            paused: current?.paused ?? false,
+            policy: current?.policy ?? DEFAULT_DESK_POLICY,
+            tasks: current?.tasks ?? [],
           },
         },
       };
@@ -311,6 +367,9 @@ export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
             roster: current?.roster ?? null,
             pending: current?.pending ?? null,
             setupOpen: false,
+            paused: current?.paused ?? false,
+            policy: current?.policy ?? DEFAULT_DESK_POLICY,
+            tasks: current?.tasks ?? [],
           },
         },
       };
@@ -327,6 +386,9 @@ export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
             roster,
             pending: current?.pending ?? null,
             setupOpen: current?.setupOpen ?? false,
+            paused: current?.paused ?? false,
+            policy: current?.policy ?? DEFAULT_DESK_POLICY,
+            tasks: current?.tasks ?? [],
           },
         },
       };
@@ -337,6 +399,40 @@ export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
       if (current === undefined) return state;
       return {
         workspaces: { ...state.workspaces, [workspace]: { ...current, pending: null } },
+      };
+    }),
+  setPolicy: (workspace, policy) =>
+    set((state) => {
+      const current = state.workspaces[workspace];
+      if (current === undefined) return state;
+      return { workspaces: { ...state.workspaces, [workspace]: { ...current, policy } } };
+    }),
+  setPaused: (workspace, paused) =>
+    set((state) => {
+      const current = state.workspaces[workspace];
+      if (current === undefined) return state;
+      return { workspaces: { ...state.workspaces, [workspace]: { ...current, paused } } };
+    }),
+  setTasks: (workspace, tasks) =>
+    set((state) => {
+      const current = state.workspaces[workspace];
+      if (current === undefined) return state;
+      return { workspaces: { ...state.workspaces, [workspace]: { ...current, tasks } } };
+    }),
+  setTaskState: (workspace, taskId, taskState) =>
+    set((state) => {
+      const current = state.workspaces[workspace];
+      if (current === undefined) return state;
+      return {
+        workspaces: {
+          ...state.workspaces,
+          [workspace]: {
+            ...current,
+            tasks: current.tasks.map((task) =>
+              task.id === taskId ? { ...task, state: taskState } : task,
+            ),
+          },
+        },
       };
     }),
 }));

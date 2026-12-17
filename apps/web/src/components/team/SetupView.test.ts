@@ -193,6 +193,9 @@ test("C13 parkMessage records the non-text-content flag for the setup surface", 
     roster: null,
     pending: { prompt: "check this", requestId: "desk:req-1", hasNonTextContent: true },
     setupOpen: true,
+    paused: false,
+    policy: { mode: "C", level: 1 },
+    tasks: [],
   });
   useTeamWorkspaceStore.getState().parkMessage(workspace, "text only", "desk:req-2", false);
   expect(useTeamWorkspaceStore.getState().workspaces[workspace]?.pending).toEqual({

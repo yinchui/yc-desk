@@ -4,7 +4,16 @@ import { m } from "../i18n/messages";
 import { useSearchQueryHistoryStore } from "../searchQueryHistoryStore";
 import { attachSidebarTree } from "../lib/sidebarTree";
 import { type EnvironmentId, type ScopedProjectRef } from "@t3tools/contracts";
-import { isDeskContainer, teamWorkspaceKey, useTeamWorkspaceStore } from "./team/SetupView";
+import {
+  DESK_DEFAULT_ROOM,
+  isDeskContainer,
+  newDeskRequestId,
+  teamWorkspaceKey,
+  useTeamWorkspaceStore,
+} from "./team/SetupView";
+import { useAtomCommand } from "../state/use-atom-command";
+import { AsyncResult } from "effect/reactivity";
+import { serverEnvironment } from "~/state/server";
 import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import {
   dropThreadContext,
@@ -990,6 +999,10 @@ function deskProjectMenuItems(group: SidebarProjectSnapshot) {
 export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReveal }) {
   const gt = useGT();
   const messages = useMessages();
+  const runDeskCommand = useAtomCommand(serverEnvironment.deskCommand, {
+    label: "YC Desk command",
+    reportFailure: false,
+  });
   const {
     projects,
     serverConfigs,
@@ -1369,15 +1382,29 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               .openSetup(teamWorkspaceKey(group.environmentId, group.id));
             return;
           case "desk-solo":
-            useTeamWorkspaceStore
-              .getState()
-              .adoptMode(
-                teamWorkspaceKey(group.environmentId, group.id),
-                "solo",
-                useTeamWorkspaceStore.getState().workspaces[
-                  teamWorkspaceKey(group.environmentId, group.id)
-                ]?.revision ?? 0,
-              );
+            {
+              const workspace = teamWorkspaceKey(group.environmentId, group.id);
+              const record = useTeamWorkspaceStore.getState().workspaces[workspace];
+              if (record === undefined) return;
+              // The server owns the mode switch: choose(skip) updates the workspace and the
+              // client adopts solo only after the receipt; the pending request is consumed.
+              void runDeskCommand({
+                environmentId: group.environmentId,
+                input: {
+                  projectId: group.id,
+                  room: DESK_DEFAULT_ROOM,
+                  requestId: newDeskRequestId(),
+                  revision: record.revision,
+                  action: "choose",
+                  body: { choice: "skip" },
+                },
+              }).then((result) => {
+                if (!AsyncResult.isSuccess(result)) return;
+                const state = useTeamWorkspaceStore.getState();
+                state.adoptMode(workspace, "solo", result.value.revision);
+                state.clearPending(workspace);
+              });
+            }
             return;
         }
       })();

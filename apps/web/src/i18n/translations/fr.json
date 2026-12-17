@@ -37010,6 +37010,39 @@
     " depuis le bouton de mise à jour."
   ],
   "9e415f0ae5ad30e1": "Mise à jour du fournisseur interrompue",
+  "3243f819315569c4": "Team conversation",
+  "0d66fc28fc77630e": [
+    "Locate ",
+    [
+      "_gt_1"
+    ]
+  ],
+  "805192c5971356b5": "Mentioned you",
+  "5227e770e6b4a1f6": "Ready for you",
+  "8e6b99c99093a8ad": "Please review",
+  "eb3bfe7375257c5b": "Progress update",
+  "fd7ec0819b7570e9": "Task",
+  "3c6c746fd9d96b14": "Queued",
+  "d79813fc3e7dc9bb": "Claimed",
+  "622a159ad0eabdcb": "Running",
+  "d85d4cb7a93a0b76": "Stopping",
+  "4ccc95ceb067e9c4": "Needs review",
+  "4d9177d1c4064d93": "Accepted",
+  "1168d0b54232a485": "Failed",
+  "25911e4a4804b73e": "Blocked",
+  "a947c85fb176ecc1": "Team paused",
+  "5b969e035556bca2": "All tasks accepted",
+  "83ad52bc5bead419": "Task reassigned",
+  "9b5f8354a2b60d06": "Member thread archived",
+  "90a6f4250f85ac57": "Approval granted",
+  "5912896acc5c1feb": "Reconnecting to the team…",
+  "dcd20525262ef28f": "Loading messages…",
+  "aa0cafb15a8af211": "No messages yet.",
+  "e2f5a3551c85ac34": "You",
+  "93fa99fe81680376": "In reply to a previous message",
+  "f1da3f62aa81c2e5": "Tool log",
+  "68415f15afff58a5": "Hide member tool logs",
+  "93818ad88679d397": "Show member tool logs",
   "2f4c824639e909c6": "YC Desk team setup",
   "efb543782d181d0e": "Choose how to set up the team",
   "a76e0337a2f6e81c": "Back to setup choices",
@@ -37069,14 +37102,35 @@
   "025538a612b475ea": "Skip",
   "2ac67a83010bab72": "Team panel",
   "712ec8235a303788": "Hide team panel",
+  "02dafbacf8a60b9c": [
+    "Stop ",
+    [
+      "_gt_1"
+    ]
+  ],
   "348b4861a728b2ff": "Show team panel",
-  "3243f819315569c4": "Team conversation",
+  "bf081fa76ca39527": "Recipients",
+  "c966b483ab9837ee": [
+    "Remove ",
+    [
+      "_gt_1"
+    ]
+  ],
   "576b57e893e03009": "Message the team",
+  "37cad7e69cbed9c0": "Mention members",
+  "4dc3ad72482abe8b": [
+    "Mention ",
+    [
+      "_gt_1"
+    ]
+  ],
+  "20a04e394f249018": "Smart routing on",
+  "7a6562ac1b313e5c": "Manual routing",
+  "1630c2b250010b2d": "Switch to mode C",
+  "a10731bcf97b0ac4": "Switch to mode B",
+  "08f3d56dfdb613f1": "Resume team",
+  "23fbb0ab38543e05": "Pause team",
   "a697d09d9d25dd04": "Ready",
-  "a947c85fb176ecc1": "Team paused",
-  "5b969e035556bca2": "All tasks accepted",
-  "83ad52bc5bead419": "Task reassigned",
-  "9b5f8354a2b60d06": "Member thread archived",
   "45fcccbc5f09d470": "Team workspace",
   "77778bad196b035f": "Members",
   "0ceff6fddec837c1": "Leader",
@@ -37084,10 +37138,16 @@
   "afcce30ee287af5e": "Switch to single-player",
   "a75335a7580e868e": "Reconfigure team",
   "abc80bb271fbbce4": "Team conversation",
-  "dcd20525262ef28f": "Loading messages…",
-  "aa0cafb15a8af211": "No messages yet.",
-  "e2f5a3551c85ac34": "You",
+  "7c17e4fe787ba92a": "Mention",
+  "4bf30b6283a056e6": "Smart routing",
+  "0f99ce12ab5dfad3": "Manual routing",
+  "886c879244ad369a": "Mode B · full autonomy",
+  "46b9fb042fb536bf": "Mode C · level",
+  "22dbeb0ebcbad425": "Resume team",
+  "13e6d0717145e588": "Pause team",
+  "cb90a377ac9d802f": "Select a member or enable smart routing.",
   "ee5cb89cf5d1b5fd": "Smart routing picks the members.",
+  "01fcc2bd8c8b2de7": "Sends to the selected members.",
   "aed147971ae54e39": "Échec de la copie",
   "6f1987ad33d55517": [
     "Saturation et luminosité de ",

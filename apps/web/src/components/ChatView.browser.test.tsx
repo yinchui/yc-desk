@@ -5,6 +5,8 @@ import {
   ThreadId,
   WS_METHODS,
   type DeskCommand,
+  type DeskEvent,
+  type DeskSetupSnapshot,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
@@ -73,8 +75,15 @@ function acceptAttachmentUploads(): Disposable {
 // One input event, where typing a key at a time takes seconds on a loaded CI runner.
 const insertText = (text: string) => cdp().send("Input.insertText", { text });
 
+/** Counts elements across the rendered page; the browser harness has no locator API. */
+const countOf = (selector: string) => document.querySelectorAll(selector).length;
+
 /** Holds every call to `method` until `release`, then ends it with `end`, until disposed. */
 class LaunchRefused extends Schema.TaggedError<LaunchRefused>()("LaunchRefused", {}) {}
+
+class DeskCommandDenied extends Schema.TaggedError<DeskCommandDenied>()("DeskCommandDenied", {
+  message: Schema.String,
+}) {}
 
 function holdRpc<Input>(method: string, end: Effect.Effect<never, Error>) {
   let release = () => {};
@@ -968,13 +977,67 @@ function answerDeskCommands(commands: DeskCommand[]): Disposable {
   });
 }
 
-async function renderDeskThread(threadName: string) {
+/** The default deskSetup snapshot an untouched workspace hydrates. */
+function deskSetupSnapshot(overrides: Partial<DeskSetupSnapshot> = {}): DeskSetupSnapshot {
+  return {
+    projectId: PROJECT_ID,
+    room: "main",
+    revision: 0,
+    mode: "new",
+    roster: null,
+    pending: null,
+    paused: false,
+    policy: { mode: "C", level: 1 },
+    tasks: [],
+    ...overrides,
+  };
+}
+
+const DESK_TEAM_ROSTER = {
+  members: [
+    {
+      id: "m1",
+      name: "Checker",
+      role: "reviewer",
+      prompt: "You are a team member.",
+      instance: "codex",
+      model: "gpt-5.4",
+      tools: [],
+      level: 1,
+    },
+    {
+      id: "m2",
+      name: "Analyst",
+      role: "analyst",
+      prompt: "You are a team member.",
+      instance: "codex",
+      model: "gpt-5.4",
+      tools: [],
+      level: 1,
+    },
+  ],
+  leader: null,
+};
+
+const deskTeamSetupSnapshot = (overrides: Partial<DeskSetupSnapshot> = {}): DeskSetupSnapshot =>
+  deskSetupSnapshot({
+    mode: "team",
+    revision: 2,
+    roster: DESK_TEAM_ROSTER,
+    ...overrides,
+  });
+
+async function renderDeskThread(
+  threadName: string,
+  setup: DeskSetupSnapshot = deskSetupSnapshot(),
+) {
   __resetTeamWorkspacesForTests();
   const stack = new AsyncDisposableStack();
   try {
     const thread = threadWithHistory(threadName, 1);
     stack.use(installFakeEnvironment([thread], { acceptCommands: true }));
     stack.use(installDeskContainer());
+    stack.use(answerRpc(WS_METHODS.deskSetup, () => Effect.succeed(setup)));
     __setClientSettingsForTests({
       ...DEFAULT_CLIENT_SETTINGS,
       onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
@@ -997,6 +1060,18 @@ async function renderDeskThread(threadName: string) {
     throw error;
   }
 }
+
+const deskEvent = (overrides: Partial<DeskEvent> & { readonly id: string }): DeskEvent => ({
+  projectId: PROJECT_ID,
+  room: "main",
+  seq: 1,
+  kind: "event",
+  body: {},
+  ...overrides,
+});
+
+/** The team composer's text area; the single-player composer sits underneath the shell. */
+const teamEditor = () => page.getByLabelText("Message the team");
 
 it("C13 第二版桌面外壳与首次组队：第一条消息暂存，取消不投递，单人路径原样保留", async () => {
   const deskCommands: DeskCommand[] = [];
@@ -1025,7 +1100,18 @@ it("C13 第二版桌面外壳与首次组队：第一条消息暂存，取消不
   // Cancel keeps the input intact: the parked prompt returns to the composer and nothing was sent.
   await expect.element(page.getByTestId("composer-editor")).toHaveTextContent("C13 cancel request");
   expect(dispatchedCommands().filter((command) => command.type !== "thread.visit")).toEqual([]);
-  expect(deskCommands).toEqual([]);
+  // The parked text was recorded server-side (mode stays new); no decision, no delivery.
+  expect(
+    deskCommands.filter(
+      (command) =>
+        command.action === "post" &&
+        typeof command.body === "object" &&
+        command.body !== null &&
+        !Array.isArray(command.body) &&
+        (command.body as Record<string, unknown>).text === "C13 cancel request",
+    ),
+  ).toHaveLength(1);
+  expect(deskCommands.some((command) => command.action === "choose")).toBe(false);
 });
 
 it("C13 第二版桌面外壳与首次组队：确认提交 roster 且仅投递一次原始请求", async () => {
@@ -1097,17 +1183,18 @@ it("C13 第二版桌面外壳与首次组队：确认提交 roster 且仅投递�
       }),
     ),
   );
-  // Exactly one delivery post carried the original request.
-  expect(
-    deskCommands.filter(
-      (command) =>
-        command.action === "post" &&
-        typeof command.body === "object" &&
-        command.body !== null &&
-        !Array.isArray(command.body) &&
-        (command.body as Record<string, unknown>).text === "C13 confirm request",
-    ),
-  ).toHaveLength(1);
+  // The parked request is recorded once at park time and delivered once at confirm time
+  // under a derived idempotent requestId, so replayed confirms never deliver twice.
+  const posts = deskCommands.filter(
+    (command) =>
+      command.action === "post" &&
+      typeof command.body === "object" &&
+      command.body !== null &&
+      !Array.isArray(command.body) &&
+      (command.body as Record<string, unknown>).text === "C13 confirm request",
+  );
+  expect(posts).toHaveLength(2);
+  expect(posts[1]!.requestId).toBe(`deliver:${posts[0]!.requestId}`);
 
   // The team shell shows the desk event stream and the confirmed member panel.
   await expect.element(page.getByText("Team conversation").first()).toBeVisible();
@@ -1173,7 +1260,8 @@ it("C13 第二版桌面外壳与首次组队：带附件的首条消息阻止组
       }),
     ),
   );
-  expect(deskCommands.some((command) => command.action === "post")).toBe(false);
+  // The parked text was recorded at park time, but nothing was delivered to the team.
+  expect(deskCommands.some((command) => command.requestId.startsWith("deliver:"))).toBe(false);
   await expect.element(page.getByText("YC Desk first-time team setup")).not.toBeInTheDocument();
 });
 
@@ -1198,7 +1286,7 @@ it("C13 第二版桌面外壳与首次组队：跳过后保存单人模式并走
       }),
     ),
   );
-  // The single-player path delivers the parked message (no desk post at all).
+  // The single-player path delivers the parked message.
   await vi.waitFor(() =>
     expect(dispatchedCommands()).toContainEqual(
       expect.objectContaining({
@@ -1207,7 +1295,305 @@ it("C13 第二版桌面外壳与首次组队：跳过后保存单人模式并走
       }),
     ),
   );
-  expect(deskCommands.some((command) => command.action === "post")).toBe(false);
+  // The parked text was recorded server-side at park time, but nothing was delivered to
+  // the team: skip keeps the single-player path, so no delivery command may exist.
+  expect(deskCommands.some((command) => command.requestId.startsWith("deliver:"))).toBe(false);
   await expect.element(page.getByText("YC Desk first-time team setup")).not.toBeInTheDocument();
   await expect.element(page.getByText("C13 skip request")).toBeVisible();
+});
+
+// ── C14: team conversation timeline, routing and permission controls ──────────────────
+
+const deskPostEvent = (id: string, text: string, seq: number): DeskEvent =>
+  deskEvent({
+    id,
+    seq,
+    kind: "delivery",
+    body: {
+      type: "delivery",
+      message: id,
+      text,
+      projectId: PROJECT_ID,
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      createdBy: "user",
+      creationSource: "web",
+    },
+  });
+
+const deskHandoffEvent = (
+  id: string,
+  seq: number,
+  sender: string,
+  target: string,
+  text: string,
+): DeskEvent =>
+  deskEvent({
+    id,
+    seq,
+    kind: "handoff",
+    body: { type: "handoff", kind: "mention", target, sender, text, replyTo: null, depth: 0 },
+  });
+
+it("C14 重载后从快照恢复团队与待发消息并重新进入组队引导", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  await using _app = await renderDeskThread(
+    "thread-c14-hydrate",
+    deskSetupSnapshot({ mode: "new", pending: { id: "parked-7", prompt: "Reloaded prompt" } }),
+  );
+
+  // The rehydrated workspace re-opens the setup decision with the parked message intact.
+  await expect.element(page.getByText("YC Desk first-time team setup")).toBeVisible();
+  await expect.element(page.getByText("Reloaded prompt")).toBeVisible();
+});
+
+it("C14 重载后团队工作区直接显示 TeamShell 与成员名单", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  await using _app = await renderDeskThread("thread-c14-reload", deskTeamSetupSnapshot());
+
+  await expect.element(page.getByText("Team conversation").first()).toBeVisible();
+  await expect.element(page.getByText("YC Desk first-time team setup")).not.toBeInTheDocument();
+  await expect.element(page.getByText("Checker")).toBeVisible();
+  await expect.element(page.getByText("Analyst")).toBeVisible();
+});
+
+it("C14 双成员流式交错：按事件序号渲染成员姓名与消息", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  using _events = answerRpc(WS_METHODS.deskSubscribe, () =>
+    Stream.fromIterable([
+      deskPostEvent("post:req-1", "Check my units", 2),
+      deskHandoffEvent("handoff:h1", 4, "m1", "m2", "Here is the data"),
+      deskHandoffEvent("handoff:h2", 6, "m2", "m1", "Data checked"),
+    ]),
+  );
+  await using _app = await renderDeskThread("thread-c14-stream", deskTeamSetupSnapshot());
+
+  await expect.element(page.getByText("Team conversation").first()).toBeVisible();
+  await expect.element(page.getByText("Check my units")).toBeVisible();
+  await expect.element(page.getByText("Here is the data")).toBeVisible();
+  await expect.element(page.getByText("Data checked")).toBeVisible();
+  // Both member messages render under their roster names (the panel lists them too).
+  await expect.element(page.getByText("Checker").first()).toBeVisible();
+  await expect.element(page.getByText("Analyst").first()).toBeVisible();
+});
+
+it("C14 成员标签：选择生成可删除 ID 标签，粘贴 @ 文本不生成目标", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  await using _app = await renderDeskThread("thread-c14-tags", deskTeamSetupSnapshot());
+  await expect.element(page.getByText("Team conversation").first()).toBeVisible();
+
+  await userEvent.click(teamEditor());
+  // Pasted literal text keeps the @ mention as plain text: no structured target is created.
+  await insertText("ask @Checker to check");
+  expect(countOf("[data-member-tag]")).toBe(0);
+
+  await page.getByRole("button", { name: "Mention members" }).click();
+  await page.getByRole("button", { name: "Mention Checker" }).click();
+  await vi.waitFor(() => expect(countOf('[data-member-tag="m1"]')).toBe(1));
+  await page.getByRole("button", { name: "Remove Checker" }).click();
+  await vi.waitFor(() => expect(countOf("[data-member-tag]")).toBe(0));
+
+  await page.getByRole("button", { name: "Mention members" }).click();
+  await page.getByRole("button", { name: "Mention Checker" }).click();
+  await userEvent.click(teamEditor());
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(deskCommands).toContainEqual(
+      expect.objectContaining({
+        action: "post",
+        body: expect.objectContaining({ text: "ask @Checker to check", to: ["m1"], auto: true }),
+      }),
+    ),
+  );
+});
+
+it("C14 提交路径唯一：Enter 与按钮共用同一幂等 requestId 且每次只提交一次", async () => {
+  const deskCommands: DeskCommand[] = [];
+  let failNext = true;
+  using _desk = answerRpc(WS_METHODS.deskCommand, (input: DeskCommand) => {
+    deskCommands.push(input);
+    if (failNext && input.action === "post") {
+      failNext = false;
+      return Effect.fail(new DeskCommandDenied({ message: "temporary failure" }));
+    }
+    return Effect.succeed({ id: input.requestId, revision: 2 });
+  });
+  await using _app = await renderDeskThread("thread-c14-request", deskTeamSetupSnapshot());
+  await expect.element(page.getByText("Team conversation").first()).toBeVisible();
+
+  await userEvent.click(teamEditor());
+  await insertText("retry once");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByRole("alert")).toHaveTextContent("temporary failure");
+
+  // The button retries the same draft: the same idempotent requestId, and no second send
+  // from the form or Enter path.
+  await page.getByRole("button", { name: "Send" }).click();
+  await vi.waitFor(() => expect(deskCommands).toHaveLength(2));
+  expect(deskCommands[0]!.requestId).toBe(deskCommands[1]!.requestId);
+  expect(deskCommands.filter((command) => command.action === "post")).toHaveLength(2);
+});
+
+it("C14 手动/智能路由切换：post 携带结构化 to 与 auto", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  await using _app = await renderDeskThread("thread-c14-route", deskTeamSetupSnapshot());
+  await expect.element(page.getByText("Team conversation").first()).toBeVisible();
+
+  // Manual routing without a target blocks sending.
+  await page.getByRole("button", { name: "Smart routing on" }).click();
+  await expect.element(page.getByRole("button", { name: "Send" })).toBeDisabled();
+
+  await page.getByRole("button", { name: "Mention members" }).click();
+  await page.getByRole("button", { name: "Mention Checker" }).click();
+  await userEvent.click(teamEditor());
+  await insertText("manual task");
+  await page.getByRole("button", { name: "Send" }).click();
+  await vi.waitFor(() =>
+    expect(deskCommands).toContainEqual(
+      expect.objectContaining({
+        action: "post",
+        body: expect.objectContaining({ text: "manual task", to: ["m1"], auto: false }),
+      }),
+    ),
+  );
+});
+
+it("C14 B/C 切换仅在收据后生效且失败恢复旧值，成员消息不得触发切换", async () => {
+  const deskCommands: DeskCommand[] = [];
+  let failPolicy = true;
+  using _desk = answerRpc(WS_METHODS.deskCommand, (input: DeskCommand) => {
+    deskCommands.push(input);
+    if (failPolicy && input.action === "policy") {
+      return Effect.fail(new DeskCommandDenied({ message: "policy denied" }));
+    }
+    return Effect.succeed({ id: input.requestId, revision: 2 });
+  });
+  using _events = answerRpc(WS_METHODS.deskSubscribe, () =>
+    Stream.fromIterable([deskHandoffEvent("handoff:h1", 2, "m1", "m2", "working on it")]),
+  );
+  await using _app = await renderDeskThread("thread-c14-policy", deskTeamSetupSnapshot());
+  await expect.element(page.getByText("Team conversation").first()).toBeVisible();
+  await expect.element(page.getByText("working on it")).toBeVisible();
+
+  // A member event is display-only: the scope stays C.
+  await expect.element(page.getByText("Mode C · level 1")).toBeVisible();
+
+  await page.getByRole("button", { name: "Switch to mode B" }).click();
+  await vi.waitFor(() =>
+    expect(deskCommands.some((command) => command.action === "policy")).toBe(true),
+  );
+  await expect.element(page.getByRole("alert")).toHaveTextContent("policy denied");
+  // No receipt: the displayed scope never moved.
+  await expect.element(page.getByText("Mode C · level 1")).toBeVisible();
+
+  failPolicy = false;
+  await page.getByRole("button", { name: "Switch to mode B" }).click();
+  await expect.element(page.getByText("Mode B · full autonomy")).toBeVisible();
+});
+
+it("C14 单成员停止携带正确 taskId/attempt，暂停全队调用无 taskId 的 stop", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  await using _app = await renderDeskThread(
+    "thread-c14-stop",
+    deskTeamSetupSnapshot({
+      tasks: [
+        {
+          id: "t1",
+          title: "Check units",
+          member: "m1",
+          deps: [],
+          reviewer: null,
+          files: [],
+          state: "running",
+          attempt: 2,
+          revision: 0,
+          artifact: null,
+          error: null,
+        },
+      ],
+    }),
+  );
+  await expect.element(page.getByText("Team conversation").first()).toBeVisible();
+
+  await page.getByRole("button", { name: "Stop Checker" }).click();
+  await vi.waitFor(() =>
+    expect(deskCommands).toContainEqual(
+      expect.objectContaining({
+        action: "stop",
+        body: expect.objectContaining({ taskId: "t1", attempt: 2 }),
+      }),
+    ),
+  );
+  await page.getByRole("button", { name: "Pause team" }).click();
+  await vi.waitFor(() =>
+    expect(deskCommands).toContainEqual(expect.objectContaining({ action: "stop", body: {} })),
+  );
+  await expect.element(page.getByRole("button", { name: "Resume team" })).toBeVisible();
+  await page.getByRole("button", { name: "Resume team" }).click();
+  await vi.waitFor(() =>
+    expect(deskCommands).toContainEqual(expect.objectContaining({ action: "resume", body: {} })),
+  );
+});
+
+it("C14 重复事件去重：同一事件出现两次只渲染一次且保留滚动回看", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  // A replay/live overlap re-sends one event; mergeEvents dedupes by id, so it renders once.
+  using _events = answerRpc(WS_METHODS.deskSubscribe, () =>
+    Stream.fromIterable([
+      deskPostEvent("post:e1", "first", 1),
+      deskPostEvent("post:e2", "second", 2),
+      deskPostEvent("post:e2", "second", 2),
+      deskPostEvent("post:e3", "third", 3),
+    ]),
+  );
+  await using _app = await renderDeskThread("thread-c14-gap", deskTeamSetupSnapshot());
+
+  await expect.element(page.getByText("Team conversation").first()).toBeVisible();
+  await expect.element(page.getByText("first")).toBeVisible();
+  await expect.element(page.getByText("second")).toBeVisible();
+  await expect.element(page.getByText("third")).toBeVisible();
+  await vi.waitFor(() => expect(countOf('[data-event-id="post:e2"]')).toBe(1));
+  await vi.waitFor(() => expect(countOf('[data-event-id="post:e3"]')).toBe(1));
+});
+
+it("C14 点击事件在左侧面板定位成员", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  const subscribes: unknown[] = [];
+  using _events = answerRpc(WS_METHODS.deskSubscribe, (input) => {
+    subscribes.push(input);
+    return Stream.fromIterable([deskHandoffEvent("handoff:h1", 2, "m1", "m2", "look at this")]);
+  });
+  await using _app = await renderDeskThread("thread-c14-locate", deskTeamSetupSnapshot());
+
+  await vi.waitFor(() => expect(subscribes.length).toBeGreaterThanOrEqual(1));
+  await expect.element(page.getByText("look at this")).toBeVisible();
+  await page.getByRole("button", { name: "Locate Checker" }).click();
+  await vi.waitFor(() => expect(countOf('[data-member-id="m1"][data-highlighted="true"]')).toBe(1));
+});
+
+it("C14 切换到单人模式经 choose skip 服务端确认后离开团队界面", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  await using _app = await renderDeskThread("thread-c14-solo", deskTeamSetupSnapshot());
+  await expect.element(page.getByText("Team conversation").first()).toBeVisible();
+
+  await page.getByRole("button", { name: "Switch to single-player" }).click();
+  await vi.waitFor(() =>
+    expect(deskCommands).toContainEqual(
+      expect.objectContaining({
+        action: "choose",
+        body: expect.objectContaining({ choice: "skip" }),
+      }),
+    ),
+  );
+  await expect.element(page.getByText("Team conversation").first()).not.toBeInTheDocument();
+  // The single-player surface returns.
+  await expect.element(page.getByTestId("composer-editor")).toBeVisible();
 });

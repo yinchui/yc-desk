@@ -68,6 +68,72 @@ export const DeskTaskDraft = Schema.Struct({
 });
 export type DeskTaskDraft = typeof DeskTaskDraft.Type;
 
+/** One B9 task as the room snapshot projects it for the timeline, board and stop controls. */
+export const DeskTaskState = Schema.Literals([
+  "queued",
+  "claimed",
+  "running",
+  "stopping",
+  "review",
+  "accepted",
+  "failed",
+  "blocked",
+]);
+export type DeskTaskState = typeof DeskTaskState.Type;
+
+export const DeskTaskSnapshot = Schema.Struct({
+  id: Schema.String,
+  title: Schema.String,
+  member: Schema.String,
+  deps: Schema.Array(Schema.String),
+  reviewer: Schema.NullOr(Schema.String),
+  files: Schema.Array(DeskFileClaim),
+  state: DeskTaskState,
+  attempt: Schema.Int,
+  revision: Schema.Int,
+  artifact: Schema.NullOr(Schema.String),
+  error: Schema.NullOr(Schema.String),
+});
+export type DeskTaskSnapshot = typeof DeskTaskSnapshot.Type;
+
+/** The workspace policy scope as the UI displays it; defaults to C / level 1 when unset. */
+export const DeskPolicySnapshot = Schema.Struct({
+  mode: Schema.Literals(["B", "C"]),
+  level: Schema.Int,
+});
+export type DeskPolicySnapshot = typeof DeskPolicySnapshot.Type;
+
+/** One parked request preserved across restarts; the id is the idempotent requestId. */
+export const DeskPendingSnapshot = Schema.Struct({
+  id: Schema.String,
+  prompt: Schema.String,
+});
+export type DeskPendingSnapshot = typeof DeskPendingSnapshot.Type;
+
+/**
+ * C14 setup rehydration: the authenticated workspace's current mode, roster, revision,
+ * the still-pending request, the room's pause marker, the policy scope, and the room's
+ * task snapshot. The room selects which pause marker and task list to read.
+ */
+export const DeskSetupQuery = Schema.Struct({
+  projectId: Schema.String,
+  room: Schema.String,
+});
+export type DeskSetupQuery = typeof DeskSetupQuery.Type;
+
+export const DeskSetupSnapshot = Schema.Struct({
+  projectId: Schema.String,
+  room: Schema.String,
+  revision: Schema.Number,
+  mode: Schema.Literals(["new", "solo", "team"]),
+  roster: Schema.NullOr(DeskRoster),
+  pending: Schema.NullOr(DeskPendingSnapshot),
+  paused: Schema.Boolean,
+  policy: DeskPolicySnapshot,
+  tasks: Schema.Array(DeskTaskSnapshot),
+});
+export type DeskSetupSnapshot = typeof DeskSetupSnapshot.Type;
+
 /** draft: targets, candidate instance ids, the draft, and a discussion flag.
  *  A discussion session never receives the original task's execution authority. */
 export const DeskDraftBody = Schema.Struct({

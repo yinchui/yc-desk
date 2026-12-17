@@ -269,6 +269,8 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.deskCommand]: AuthOrchestrationOperateScope,
   // Team room replay reads the public event log.
   [WS_METHODS.deskSubscribe]: AuthOrchestrationReadScope,
+  // The setup snapshot rehydrates the workspace; a read, like the event replay.
+  [WS_METHODS.deskSetup]: AuthOrchestrationReadScope,
 } as const satisfies Readonly<Record<WsRpcMethod, AuthEnvironmentScope>>;
 
 export function requiredScopeForRpcMethod(method: string): AuthEnvironmentScope {

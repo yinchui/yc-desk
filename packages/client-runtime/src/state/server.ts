@@ -2686,6 +2686,14 @@ export function createServerEnvironmentAtoms<R, E>(
     deskEvents: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:desk:events",
       tag: WS_METHODS.deskSubscribe,
+      // Stream atoms publish only the last value per chunk; every team event must arrive
+      // (the server replays history as one chunk, and live bursts batch the same way).
+      transform: (stream) => stream.pipe(Stream.rechunk(1)),
+    }),
+    // The workspace snapshot that rehydrates the team store after a reload (C14).
+    deskSetup: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:desk:setup",
+      tag: WS_METHODS.deskSetup,
     }),
     // One desk command per request at a time; a retry reuses the same lane.
     deskCommand: createEnvironmentRpcCommand(runtime, {

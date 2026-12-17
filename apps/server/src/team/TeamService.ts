@@ -3,6 +3,8 @@ import {
   CommandId,
   decodeDeskActionBody,
   DeskRoster,
+  DeskSetupSnapshot,
+  DeskTaskSnapshot,
   MessageId,
   ProjectId,
   validRoster,
@@ -10,7 +12,9 @@ import {
   type DeskCursor,
   type DeskError,
   type DeskEvent,
+  type DeskPolicySnapshot,
   type DeskReceipt,
+  type DeskSetupQuery,
   type EnvironmentId,
   type ModelSelection,
   type Roster,
@@ -67,6 +71,11 @@ export class TeamService extends Context.Service<
       input: DeskCursor,
       context: DeskSessionContext,
     ) => Stream.Stream<DeskEvent, DeskError>;
+    /** The workspace/room snapshot that rehydrates the client after a reload. */
+    readonly setup: (
+      input: DeskSetupQuery,
+      context: DeskSessionContext,
+    ) => Effect.Effect<DeskSetupSnapshot, DeskError>;
   }
 >()("t3/team/TeamService") {}
 
@@ -77,9 +86,11 @@ export const bindSession = (
 ): {
   readonly command: (input: DeskCommand) => Effect.Effect<DeskReceipt, DeskError>;
   readonly subscribe: (input: DeskCursor) => Stream.Stream<DeskEvent, DeskError>;
+  readonly setup: (input: DeskSetupQuery) => Effect.Effect<DeskSetupSnapshot, DeskError>;
 } => ({
   command: (input) => service.command(input, context),
   subscribe: (input) => service.subscribe(input, context),
+  setup: (input) => service.setup(input, context),
 });
 
 const deskErrorValue = (code: string, message: string): DeskError => ({ code, message });
@@ -379,6 +390,54 @@ const make = Effect.gen(function* () {
     }
   };
 
+  /** The stored policy scope, read defensively: an unset or damaged record falls back to C/1. */
+  const policySnapshotOf = (raw: string | null): DeskPolicySnapshot => {
+    const fallback: DeskPolicySnapshot = { mode: "C", level: 1 };
+    if (raw === null) return fallback;
+    const value = parseJson(raw);
+    if (typeof value !== "object" || value === null || Array.isArray(value)) return fallback;
+    const record = value as Record<string, unknown>;
+    const mode = record.mode === "B" || record.mode === "C" ? record.mode : fallback.mode;
+    const level =
+      typeof record.level === "number" &&
+      Number.isInteger(record.level) &&
+      record.level >= 0 &&
+      record.level <= 4
+        ? record.level
+        : fallback.level;
+    return { mode, level };
+  };
+
+  /** The still-parked request (newest first); its body is the recorded DeskPostBody. */
+  const pendingSnapshot = Effect.fn("TeamService.pendingSnapshot")(function* (workspace: string) {
+    const rows = yield* sql<{ readonly id: string; readonly body: string }>`
+      SELECT id, body FROM yc_request
+      WHERE workspace = ${workspace} AND state = 'pending'
+      ORDER BY rowid DESC LIMIT 1`;
+    const row = rows[0];
+    if (row === undefined) return null;
+    const value = parseJson(row.body);
+    const prompt =
+      value !== null && typeof value === "object" && !Array.isArray(value)
+        ? (value as Record<string, unknown>).text
+        : null;
+    return { id: row.id, prompt: typeof prompt === "string" ? prompt : "" };
+  });
+
+  const taskSnapshotOf = (task: TeamStore.TaskRecord): DeskTaskSnapshot => ({
+    id: task.id,
+    title: task.title,
+    member: task.member,
+    deps: [...task.deps],
+    reviewer: task.reviewer,
+    files: task.files.map((claim) => ({ path: claim.path, write: claim.write })),
+    state: task.state,
+    attempt: task.attempt,
+    revision: task.revision,
+    artifact: task.artifact,
+    error: task.error,
+  });
+
   const memberRefs = (roster: Roster) =>
     roster.members.map((member) => ({
       id: member.id,
@@ -562,7 +621,12 @@ const make = Effect.gen(function* () {
         // The request is recorded first; transient delivery failures never undo it and the
         // original delivery rows recover later (Recovery.recover).
         const state = yield* store.post(scope, input.requestId, encodeJsonString(body));
-        if (state === "replayed") return yield* receipt();
+        // A retry of a post whose request row was recorded but whose receipt never stored
+        // (a crash between the write and the reply) still runs the delivery path; the
+        // reserve/claim dedupe keeps it a no-op when the first attempt already delivered.
+        if (state === "replayed" && (record === undefined || record.mode !== "team")) {
+          return yield* receipt();
+        }
         if (record === undefined || record.mode !== "team") {
           // `new` only parks the request; `solo` keeps the existing single-person path.
           return yield* receipt();
@@ -1059,7 +1123,56 @@ const make = Effect.gen(function* () {
       }).pipe(Effect.mapError(toDeskError)),
     );
 
-  return TeamService.of({ command, subscribe });
+  const setup = Effect.fn("TeamService.setup")(function* (
+    input: DeskSetupQuery,
+    context: DeskSessionContext,
+  ) {
+    return yield* Effect.gen(function* () {
+      const environmentId = yield* identity.getEnvironmentId;
+      const projectId = ProjectId.make(input.projectId);
+      const workspace = workspaceKey(environmentId, projectId);
+      yield* verifyProject(projectId);
+      if (!acceptScope(context.local, context.allowed, workspace, workspace)) {
+        return yield* deskFailure(
+          "scope",
+          "The desk connection is not the identified local desktop with read access to this workspace.",
+        );
+      }
+      const record = yield* store.setup(workspace);
+      if (record === undefined) {
+        return {
+          projectId: input.projectId,
+          room: input.room,
+          revision: 0,
+          mode: "new" as const,
+          roster: null,
+          pending: null,
+          paused: false,
+          policy: policySnapshotOf(null),
+          tasks: [],
+        } satisfies DeskSetupSnapshot;
+      }
+      const scope: TeamStore.TeamScope = { workspace, room: input.room };
+      const tasks = yield* store.readTasks(scope);
+      const paused = yield* store.isPaused(scope);
+      // Only an unconfigured workspace holds genuinely parked requests: posts recorded in
+      // team/solo mode were delivered through their own path and are never re-decisioned.
+      const pending = record.mode === "new" ? yield* pendingSnapshot(workspace) : null;
+      return {
+        projectId: input.projectId,
+        room: input.room,
+        revision: record.revision,
+        mode: record.mode,
+        roster: decodeStoredRoster(record.roster),
+        pending,
+        paused,
+        policy: policySnapshotOf(record.policy),
+        tasks: tasks.map(taskSnapshotOf),
+      } satisfies DeskSetupSnapshot;
+    }).pipe(Effect.mapError(toDeskError));
+  });
+
+  return TeamService.of({ command, subscribe, setup });
 });
 
 export const layer = Layer.effect(TeamService, make);
@@ -1081,4 +1194,12 @@ export const deskSubscribe = (input: DeskCursor, context: DeskSessionContext) =>
         onSome: (service) => Effect.succeed(service.subscribe(input, context)),
       }),
     ),
+  );
+
+export const deskSetup = (input: DeskSetupQuery, context: DeskSessionContext) =>
+  Effect.flatMap(Effect.serviceOption(TeamService), (option) =>
+    Option.match(option, {
+      onNone: () => deskFailure("unavailable", "Team services are not available on this server."),
+      onSome: (service) => service.setup(input, context),
+    }),
   );

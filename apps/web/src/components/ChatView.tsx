@@ -116,8 +116,9 @@ import {
   type AssistantCitation,
   type ResponseContextRecord,
   type ChatFileAttachment,
+  type DeskAction,
   type DeskCommand,
-  type DeskPostBody,
+  type DeskSetupSnapshot,
   type EnvironmentId,
   type MessageId,
   type ModelSelection,
@@ -208,7 +209,7 @@ import {
   squashAtomCommandFailure,
   type AtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import { AsyncResult } from "effect/reactivity";
+import { AsyncResult, Atom } from "effect/reactivity";
 import { isElectron } from "../env";
 import { useActiveThreadRef } from "../hooks/useActiveThreadRef";
 import { composerRequiresModifier, formatAssistantCitationForComposer } from "../composer-logic";
@@ -600,6 +601,9 @@ function createPromptHistoryReader(input: {
     };
   };
 }
+
+/** The deskSetup query while no project is active; hydration only reads successful results. */
+const noDeskSetupAtom = Atom.make(AsyncResult.initial<DeskSetupSnapshot>());
 
 export default function ChatView(props: ChatViewProps) {
   const gt = useGT();
@@ -3603,6 +3607,31 @@ export default function ChatView(props: ChatViewProps) {
     label: "YC Desk command",
     reportFailure: false,
   });
+  // A mount-unique query key (the server drops unknown query fields when decoding) makes the
+  // hydration snapshot fresh per mount instead of reusing a cached one from an earlier view.
+  const [deskSetupKey] = useState(() => newDeskRequestId());
+  const deskSetupResult = useAtomValue(
+    !deskContainer || activeProject === null
+      ? noDeskSetupAtom
+      : serverEnvironment.deskSetup({
+          environmentId,
+          input: {
+            projectId: activeProject.id,
+            room: DESK_DEFAULT_ROOM,
+            key: deskSetupKey,
+          } as Parameters<typeof serverEnvironment.deskSetup>[0]["input"],
+        }),
+  );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- rehydrates the team workspace store from the deskSetup snapshot after a reload; hydrate never clobbers a live record
+  useEffect(() => {
+    if (!deskContainer || activeProject === null) return;
+    if (!AsyncResult.isSuccess(deskSetupResult)) return;
+    const snapshot = deskSetupResult.value;
+    if (snapshot.projectId !== activeProject.id) return;
+    useTeamWorkspaceStore
+      .getState()
+      .hydrate(teamWorkspaceKey(environmentId, activeProject.id), snapshot);
+  }, [deskContainer, activeProject, environmentId, deskSetupResult]);
   const deskCommandErrorText = (error: unknown) => {
     if (
       typeof error === "object" &&
@@ -3665,33 +3694,35 @@ export default function ChatView(props: ChatViewProps) {
       },
     });
   });
-  const deskPost = useStableCallback(async (body: DeskPostBody): Promise<DeskCommandOutcome> => {
-    if (activeProject === null) {
-      return { ok: false, message: gt`The team command did not complete.` };
-    }
-    return deskCommandOutcome({
-      projectId: activeProject.id,
-      room: DESK_DEFAULT_ROOM,
-      requestId: newDeskRequestId(),
-      revision: deskRevisionOf(activeProject.id),
-      action: "post",
-      body: {
-        text: body.text,
-        to: body.to,
-        auto: body.auto,
-        ...(body.replyTo === undefined ? {} : { replyTo: body.replyTo }),
-        ...(body.modelSelection === undefined ? {} : { modelSelection: body.modelSelection }),
-        ...(body.tasks === undefined ? {} : { tasks: body.tasks }),
-      },
-    });
-  });
+  /** Every team control runs one desk command with an explicit idempotent requestId. */
+  const deskRun = useStableCallback(
+    async (
+      action: DeskAction,
+      body: DeskCommand["body"],
+      requestId: string,
+    ): Promise<DeskCommandOutcome> => {
+      if (activeProject === null) {
+        return { ok: false, message: gt`The team command did not complete.` };
+      }
+      return deskCommandOutcome({
+        projectId: activeProject.id,
+        room: DESK_DEFAULT_ROOM,
+        requestId,
+        revision: deskRevisionOf(activeProject.id),
+        action,
+        body,
+      });
+    },
+  );
   const deliverParkedToTeam = useStableCallback(
     (pending: PendingOriginalMessage, projectId: ProjectId) => {
-      // The parked request id keeps the delivery idempotent: delivered exactly once.
+      // The park itself was recorded server-side under `pending.requestId`; the delivery is
+      // a distinct command with an id derived from it, so retried confirms replay one receipt
+      // instead of re-delivering, and the parked row stays distinguishable in the snapshot.
       void deskCommandOutcome({
         projectId,
         room: DESK_DEFAULT_ROOM,
-        requestId: pending.requestId,
+        requestId: `deliver:${pending.requestId}`,
         revision: deskRevisionOf(projectId),
         action: "post",
         body: { text: pending.prompt, to: [], auto: true },
@@ -3747,14 +3778,28 @@ export default function ChatView(props: ChatViewProps) {
     ) {
       return false;
     }
+    const requestId = newDeskRequestId();
     useTeamWorkspaceStore
       .getState()
       .parkMessage(
         teamWorkspaceKey(environmentId, activeProject.id),
         prompt,
-        newDeskRequestId(),
+        requestId,
         hasNonTextContent,
       );
+    if (!hasNonTextContent) {
+      // Text-only parked requests are recorded server-side (mode stays "new", nothing is
+      // delivered), so the deskSetup snapshot rehydrates the pending message after a reload;
+      // the confirm-time delivery derives its own id from this one (see deliverParkedToTeam).
+      void deskCommandOutcome({
+        projectId: activeProject.id,
+        room: DESK_DEFAULT_ROOM,
+        requestId,
+        revision: deskRevisionOf(activeProject.id),
+        action: "post",
+        body: { text: prompt, to: [], auto: true },
+      });
+    }
     // Mirror the usage-limits command: park the message, then clear the composer prompt.
     // Attachments and context chips stay in the draft; cancel restores the prompt below.
     setComposerDraftPrompt(composerDraftTarget, "");
@@ -4247,10 +4292,10 @@ export default function ChatView(props: ChatViewProps) {
           roster={record.roster}
           candidates={deskCandidates}
           deskEventsAtom={serverEnvironment.deskEvents}
-          deskPost={deskPost}
-          onSwitchSolo={() =>
-            useTeamWorkspaceStore.getState().adoptMode(workspaceKey, "solo", record.revision)
-          }
+          tasks={record.tasks}
+          policy={record.policy}
+          paused={record.paused}
+          deskRun={deskRun}
           onReconfigure={() => useTeamWorkspaceStore.getState().openSetup(workspaceKey)}
         />
       );
