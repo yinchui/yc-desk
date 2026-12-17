@@ -421,6 +421,7 @@ export default function TeamWorkspace(props: TeamWorkspaceProps) {
         roster={roster}
         tasks={record.tasks}
         deskEventsAtom={props.deskEventsAtom}
+        onRefreshTasks={props.onRefreshTasks}
         highlightedMemberId={highlightedMemberId}
         onLocateMember={setHighlightedMemberId}
       />

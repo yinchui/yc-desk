@@ -1,7 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { BotIcon, CirclePauseIcon, TerminalSquareIcon } from "lucide-react";
 import { T, useGT } from "gt-react";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Atom, AsyncResult } from "effect/reactivity";
 
 import type { DeskTaskSnapshot, EnvironmentId, ProjectId, Roster } from "@t3tools/contracts";
@@ -27,6 +27,7 @@ export type TeamConversationProps = {
   readonly roster: Roster;
   readonly tasks: ReadonlyArray<DeskTaskSnapshot>;
   /** The C12 desk subscription family; the cursor below drives seq replay on gaps. */
+  readonly onRefreshTasks: () => void;
   readonly deskEventsAtom: typeof serverEnvironment.deskEvents;
   /** The member highlighted in the left panel; a timeline click locates a member there. */
   readonly highlightedMemberId: string | null;
@@ -144,6 +145,16 @@ export default function TeamConversation(props: TeamConversationProps) {
   });
 
   const events = log.events;
+  // The reply and its task transition commit together, after the original post receipt.
+  const lastReply = events.findLast((event) => event.kind === "reply")?.seq ?? 0;
+  const refreshed = useRef(0);
+  const { onRefreshTasks } = props;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- refresh the shared server snapshot once per terminal event batch, including reconnect replay
+  useEffect(() => {
+    if (lastReply <= refreshed.current) return;
+    refreshed.current = lastReply;
+    onRefreshTasks();
+  }, [lastReply, onRefreshTasks]);
   const toolLogCount = events.reduce(
     (count, event) => count + (isPrivateToolLogEvent(event) ? 1 : 0),
     0,

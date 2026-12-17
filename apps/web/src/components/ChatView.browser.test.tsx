@@ -2395,3 +2395,37 @@ it("YC Desk 组队讨论：选择本地顾问生成草案、继续讨论并转�
   expect(roster?.members.map((member) => member.id)).toEqual(["lead"]);
   expect(deskCommands.filter((command) => command.action === "choose")).toHaveLength(1);
 });
+
+it("C15 refreshes a running card on asynchronous reply while the board is visible", async () => {
+  const signal = Promise.withResolvers<void>();
+  const reply = {
+    ...deskHandoffEvent("reply:r", 3, "m1", "m2", "done"),
+    kind: "reply",
+    body: { type: "reply", member: "m1", taskId: "t1", run: "r", text: "done" },
+  };
+  using _events = answerRpc(WS_METHODS.deskSubscribe, () =>
+    Stream.fromEffect(
+      Effect.promise(async () => {
+        await signal.promise;
+        return reply;
+      }),
+    ),
+  );
+  const task = { ...deskFailedTask(), error: null, artifact: null };
+  await using _app = await renderDeskThread(
+    "thread-c15-async",
+    deskTeamSetupSnapshot({ tasks: [{ ...task, state: "running", revision: 2 }] }),
+  );
+  await page.getByRole("tab", { name: "Board" }).click();
+  await vi.waitFor(() =>
+    expect(countOf('[data-task-column="running"] [data-task-card="t1"]')).toBe(1),
+  );
+  using _setup = answerRpc(WS_METHODS.deskSetup, () =>
+    Effect.succeed(deskTeamSetupSnapshot({ tasks: [{ ...task, state: "review", revision: 3 }] })),
+  );
+  signal.resolve();
+  await vi.waitFor(() =>
+    expect(countOf('[data-task-column="review"] [data-task-card="t1"]')).toBe(1),
+  );
+  expect(countOf('[data-task-column="running"] [data-task-card="t1"]')).toBe(0);
+});
