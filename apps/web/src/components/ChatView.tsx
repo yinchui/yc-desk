@@ -93,8 +93,10 @@ import TeamSetup from "./team/TeamSetup";
 import TeamShell from "./team/TeamShell";
 import {
   DESK_DEFAULT_ROOM,
+  deskSendContextHasNonTextContent,
   newDeskRequestId,
   projectDeskCandidates,
+  shouldParkDeskSend,
   teamWorkspaceKey,
   useDeskContainer,
   useTeamWorkspace,
@@ -3499,7 +3501,7 @@ export default function ChatView(props: ChatViewProps) {
     scrollToEnd,
     setThreadError,
   });
-  const { onSend, captureDetachedSend } = useComposerSend({
+  const { onSend } = useComposerSend({
     environmentId,
     workspaceMissing: missingWorkspace !== null,
     routeThreadKey,
@@ -3732,36 +3734,52 @@ export default function ChatView(props: ChatViewProps) {
       deliverParkedSolo(pending.prompt);
     }
   });
-  const onComposerSendStable = useStableCallback((...args: Parameters<typeof onSend>) => {
+  // One park decision guards every send path: the direct composer send and the detached
+  // dictation capture (which otherwise bypasses onComposerSendStable) share this function.
+  const parkUnconfiguredSend = (prompt: string, hasNonTextContent: boolean): boolean => {
     if (
-      deskContainer &&
-      activeProject !== null &&
-      (teamWorkspace === undefined ||
-        (teamWorkspace.mode !== "solo" && teamWorkspace.mode !== "team"))
+      !shouldParkDeskSend({
+        deskContainer,
+        mode: teamWorkspace?.mode,
+        prompt,
+      }) ||
+      activeProject === null
     ) {
-      const [, , , directAnnotation, detachedOverride] = args;
-      if (directAnnotation === undefined) {
-        const prompt = detachedOverride ? detachedOverride.prompt : promptRef.current;
-        if (prompt.trim() !== "") {
-          useTeamWorkspaceStore
-            .getState()
-            .parkMessage(
-              teamWorkspaceKey(environmentId, activeProject.id),
-              prompt,
-              newDeskRequestId(),
-            );
-          // Mirror the usage-limits command: park the message, then clear the composer.
-          setComposerDraftPrompt(composerDraftTarget, "");
-          if (currentRouteThreadKeyRef.current === routeThreadKey) {
-            promptRef.current = "";
-            composerRef.current?.resetCursorState();
-          }
-          return;
-        }
-      }
+      return false;
+    }
+    useTeamWorkspaceStore
+      .getState()
+      .parkMessage(
+        teamWorkspaceKey(environmentId, activeProject.id),
+        prompt,
+        newDeskRequestId(),
+        hasNonTextContent,
+      );
+    // Mirror the usage-limits command: park the message, then clear the composer prompt.
+    // Attachments and context chips stay in the draft; cancel restores the prompt below.
+    setComposerDraftPrompt(composerDraftTarget, "");
+    if (currentRouteThreadKeyRef.current === routeThreadKey) {
+      promptRef.current = "";
+      composerRef.current?.resetCursorState();
+    }
+    return true;
+  };
+  const gateDeskSend = (...args: Parameters<typeof onSend>) => {
+    const [, , , directAnnotation, detachedOverride] = args;
+    if (directAnnotation === undefined) {
+      const prompt = detachedOverride ? detachedOverride.prompt : promptRef.current;
+      const context =
+        detachedOverride !== undefined
+          ? detachedOverride.sendContext
+          : (composerRef.current?.getSendContext() ?? null);
+      const hasNonTextContent =
+        context !== null ? deskSendContextHasNonTextContent(context) : composerHasNonPromptContent;
+      if (parkUnconfiguredSend(prompt, hasNonTextContent)) return;
     }
     return onSend(...args);
-  });
+  };
+  const onComposerSendStable = useStableCallback(gateDeskSend);
+  const captureDetachedSendGated = useStableCallback(() => gateDeskSend);
   const sendPreviewAnnotation = (
     annotation: PreviewAnnotationPayload,
     image: ComposerImageAttachment | null,
@@ -4195,13 +4213,27 @@ export default function ChatView(props: ChatViewProps) {
           projectTitle={projectTitle}
           room={DESK_DEFAULT_ROOM}
           pendingPrompt={record.pending?.prompt ?? null}
+          pendingHasNonTextContent={record.pending?.hasNonTextContent === true}
           candidates={deskCandidates}
           loading={serverConfig === null}
           choose={deskChoose}
           saveDraft={deskSaveDraft}
           onConfirmed={handleTeamConfirmed}
           onSkipped={handleTeamSkipped}
-          onCancel={() => useTeamWorkspaceStore.getState().closeSetup(workspaceKey)}
+          onCancel={() => {
+            const pending = useTeamWorkspaceStore.getState().workspaces[workspaceKey]?.pending;
+            useTeamWorkspaceStore.getState().closeSetup(workspaceKey);
+            // Cancel keeps the input intact: restore the parked prompt into the composer
+            // (attachments and context chips were never cleared) when the draft is empty.
+            if (
+              pending !== null &&
+              pending !== undefined &&
+              (useComposerDraftStore.getState().getComposerDraft(composerDraftTarget)?.prompt ??
+                "") === ""
+            ) {
+              setComposerDraftPrompt(composerDraftTarget, pending.prompt);
+            }
+          }}
         />
       );
     }
@@ -4689,7 +4721,7 @@ export default function ChatView(props: ChatViewProps) {
                                 onCompactContext={onComposerCompactContextStable}
                                 onSend={onComposerSendStable}
                                 onSteerNextQueuedMessage={steerNextQueuedMessageStable}
-                                captureDetachedSend={captureDetachedSend}
+                                captureDetachedSend={captureDetachedSendGated}
                                 onResume={onComposerResumeStable}
                                 onInterrupt={onInterruptStable}
                                 onSelectActivePendingUserInputOption={

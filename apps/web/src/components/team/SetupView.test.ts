@@ -4,11 +4,15 @@ import type { ProviderDriverKind, ServerProvider } from "@t3tools/contracts";
 
 import {
   deskCandidateAvailability,
+  deskSendContextHasNonTextContent,
   projectDeskCandidates,
   rosterDraftProblem,
   rosterFromDraft,
   setupView,
+  shouldParkDeskSend,
   teamWorkspaceKey,
+  useTeamWorkspaceStore,
+  __resetTeamWorkspacesForTests,
 } from "./SetupView.ts";
 
 test("C13 第二版桌面外壳与首次组队", () => {
@@ -141,4 +145,59 @@ test("C13 rosterFromDraft trims and drops empty optional fields", () => {
 
 test("C13 workspace key matches the server contract", () => {
   expect(teamWorkspaceKey("environment-a", "project-b")).toBe("environment-a:project-b");
+});
+
+test("C13 shared park decision guards every send path identically", () => {
+  expect(shouldParkDeskSend({ deskContainer: true, mode: undefined, prompt: "do it" })).toBe(true);
+  expect(shouldParkDeskSend({ deskContainer: true, mode: "new", prompt: "do it" })).toBe(true);
+  expect(shouldParkDeskSend({ deskContainer: true, mode: "solo", prompt: "do it" })).toBe(false);
+  expect(shouldParkDeskSend({ deskContainer: true, mode: "team", prompt: "do it" })).toBe(false);
+  // Outside the recognized container, even an unconfigured workspace never parks.
+  expect(shouldParkDeskSend({ deskContainer: false, mode: undefined, prompt: "do it" })).toBe(
+    false,
+  );
+  expect(shouldParkDeskSend({ deskContainer: true, mode: undefined, prompt: "   " })).toBe(false);
+});
+
+test("C13 send context detects attachments and context beyond the prompt text", () => {
+  const context = {
+    images: [],
+    files: [],
+    terminalContexts: [],
+    previewAnnotations: [],
+    reviewComments: [],
+    threadContexts: [],
+    environmentContexts: [],
+  };
+  expect(deskSendContextHasNonTextContent(context)).toBe(false);
+  for (const key of [
+    "images",
+    "files",
+    "terminalContexts",
+    "previewAnnotations",
+    "reviewComments",
+    "threadContexts",
+    "environmentContexts",
+  ] as const) {
+    expect(deskSendContextHasNonTextContent({ ...context, [key]: [{}] }), key).toBe(true);
+  }
+});
+
+test("C13 parkMessage records the non-text-content flag for the setup surface", () => {
+  __resetTeamWorkspacesForTests();
+  const workspace = teamWorkspaceKey("environment-a", "project-b");
+  useTeamWorkspaceStore.getState().parkMessage(workspace, "check this", "desk:req-1", true);
+  expect(useTeamWorkspaceStore.getState().workspaces[workspace]).toEqual({
+    mode: "new",
+    revision: 0,
+    roster: null,
+    pending: { prompt: "check this", requestId: "desk:req-1", hasNonTextContent: true },
+    setupOpen: true,
+  });
+  useTeamWorkspaceStore.getState().parkMessage(workspace, "text only", "desk:req-2", false);
+  expect(useTeamWorkspaceStore.getState().workspaces[workspace]?.pending).toEqual({
+    prompt: "text only",
+    requestId: "desk:req-2",
+    hasNonTextContent: false,
+  });
 });

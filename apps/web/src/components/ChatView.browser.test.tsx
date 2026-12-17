@@ -1022,8 +1022,8 @@ it("C13 第二版桌面外壳与首次组队：第一条消息暂存，取消不
 
   await page.getByRole("button", { name: "Cancel", exact: true }).click();
   await expect.element(page.getByText("YC Desk first-time team setup")).not.toBeInTheDocument();
-  // The parked message stayed local; the composer was cleared and nothing was sent.
-  await expect.element(page.getByTestId("composer-editor")).toHaveTextContent("");
+  // Cancel keeps the input intact: the parked prompt returns to the composer and nothing was sent.
+  await expect.element(page.getByTestId("composer-editor")).toHaveTextContent("C13 cancel request");
   expect(dispatchedCommands().filter((command) => command.type !== "thread.visit")).toEqual([]);
   expect(deskCommands).toEqual([]);
 });
@@ -1114,6 +1114,67 @@ it("C13 第二版桌面外壳与首次组队：确认提交 roster 且仅投递�
   await vi.waitFor(() => expect(deskSubscribes).toHaveLength(1));
   await expect.element(page.getByText("C13 confirm request")).toBeVisible();
   await expect.element(page.getByText("Checker")).toBeVisible();
+});
+
+it("C13 第二版桌面外壳与首次组队：带附件的首条消息阻止组队确认，跳过保留完整上下文", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  await using _app = await renderDeskThread("thread-c13-attachment");
+  using _uploads = acceptAttachmentUploads();
+
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  const input = document.querySelector<HTMLInputElement>(
+    'form[data-chat-composer-form] input[type="file"]',
+  );
+  expect(input).not.toBeNull();
+  const files = new DataTransfer();
+  files.items.add(new File([PNG], "note.png", { type: "image/png" }));
+  input!.files = files.files;
+  input!.dispatchEvent(new Event("change", { bubbles: true }));
+  await expect.element(page.getByRole("img", { name: "note.png" })).toBeVisible();
+
+  await insertText("C13 attachment request");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(page.getByText("YC Desk first-time team setup")).toBeVisible();
+  // The setup surface calls out that team delivery would drop the attachment.
+  await expect
+    .element(page.getByText("Attachments and context are not delivered to the team yet."))
+    .toBeVisible();
+
+  await page.getByText("Manual setup").click();
+  await page.getByRole("button", { name: "Add member" }).click();
+  await userEvent.type(page.getByLabelText("Name"), "Checker");
+  await userEvent.type(page.getByLabelText("Role"), "reviewer");
+  await userEvent.type(page.getByLabelText("Prompt"), "check units");
+  // Confirm is blocked with an explanation; no choose/post may leave the client.
+  const confirmButton = page.getByRole("button", { name: "Confirm team" });
+  await expect.element(confirmButton).toBeDisabled();
+  await expect.element(confirmButton).toHaveAttribute("aria-disabled", "true");
+  expect(deskCommands).toEqual([]);
+  expect(dispatchedCommands().filter((command) => command.type !== "thread.visit")).toEqual([]);
+
+  // Skip keeps the full original draft on the single-player path, attachment included.
+  await page.getByRole("button", { name: "Skip", exact: true }).click();
+  await vi.waitFor(() =>
+    expect(deskCommands).toContainEqual(
+      expect.objectContaining({
+        action: "choose",
+        body: expect.objectContaining({ choice: "skip" }),
+      }),
+    ),
+  );
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        text: expect.stringContaining("C13 attachment request"),
+        attachments: [expect.objectContaining({ type: "image", id: "upload-1" })],
+      }),
+    ),
+  );
+  expect(deskCommands.some((command) => command.action === "post")).toBe(false);
+  await expect.element(page.getByText("YC Desk first-time team setup")).not.toBeInTheDocument();
 });
 
 it("C13 第二版桌面外壳与首次组队：跳过后保存单人模式并走原单人投递路径", async () => {

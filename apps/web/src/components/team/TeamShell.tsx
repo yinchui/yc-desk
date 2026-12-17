@@ -116,6 +116,8 @@ export default function TeamShell(props: TeamShellProps) {
   const [panelExpanded, setPanelExpanded] = useState(true);
   const [draftText, setDraftText] = useState("");
   const [sending, setSending] = useState(false);
+  // Synchronous in-flight latch: two Enter presses in one frame must not double-post.
+  const sendingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
   const toggleRef = useRef<HTMLButtonElement | null>(null);
 
@@ -168,10 +170,12 @@ export default function TeamShell(props: TeamShellProps) {
 
   const submit = async () => {
     const text = draftText.trim();
-    if (text === "" || sending) return;
+    if (text === "" || sending || sendingRef.current) return;
+    sendingRef.current = true;
     setSending(true);
     setError(null);
     const outcome = await props.deskPost({ text, to: [], auto: true });
+    sendingRef.current = false;
     setSending(false);
     if (outcome.ok) {
       setDraftText("");

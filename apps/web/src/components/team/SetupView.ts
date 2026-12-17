@@ -224,6 +224,12 @@ export type TeamWorkspaceMode = "new" | "solo" | "team";
 export type PendingOriginalMessage = {
   /** The first user request, preserved until the user confirms or skips setup. */
   readonly prompt: string;
+  /**
+   * True when the parked draft carries attachments or context (images, files, terminal or
+   * thread contexts, review comments, annotations). Team delivery does not support them yet,
+   * so TeamSetup blocks confirm while skip keeps the full single-player draft.
+   */
+  readonly hasNonTextContent: boolean;
   /** Stable id so the delivery desk post is idempotent and never delivered twice. */
   readonly requestId: string;
 };
@@ -239,7 +245,12 @@ export type TeamWorkspaceRecord = {
 
 type TeamWorkspaceStore = {
   readonly workspaces: Readonly<Record<string, TeamWorkspaceRecord>>;
-  parkMessage: (workspace: string, prompt: string, requestId: string) => void;
+  parkMessage: (
+    workspace: string,
+    prompt: string,
+    requestId: string,
+    hasNonTextContent: boolean,
+  ) => void;
   openSetup: (workspace: string) => void;
   closeSetup: (workspace: string) => void;
   adoptMode: (workspace: string, mode: TeamWorkspaceMode, revision: number) => void;
@@ -251,7 +262,7 @@ const EMPTY_TEAM_WORKSPACES: Readonly<Record<string, TeamWorkspaceRecord>> = {};
 
 export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
   workspaces: EMPTY_TEAM_WORKSPACES,
-  parkMessage: (workspace, prompt, requestId) =>
+  parkMessage: (workspace, prompt, requestId, hasNonTextContent) =>
     set((state) => ({
       workspaces: {
         ...state.workspaces,
@@ -259,7 +270,7 @@ export const useTeamWorkspaceStore = create<TeamWorkspaceStore>()((set) => ({
           mode: "new",
           revision: 0,
           roster: null,
-          pending: { prompt, requestId },
+          pending: { prompt, requestId, hasNonTextContent },
           setupOpen: true,
         },
       },
@@ -347,6 +358,48 @@ export function newDeskRequestId(): string {
 
 /** C13 has one room per project; later tasks add named rooms. */
 export const DESK_DEFAULT_ROOM = "main";
+
+/**
+ * The one park decision shared by every send path (the direct composer send and the
+ * detached dictation capture): an unconfigured workspace parks the first request instead
+ * of dispatching it. `mode` is the workspace record's mode, or undefined without one.
+ */
+export function shouldParkDeskSend(input: {
+  readonly deskContainer: boolean;
+  readonly mode: TeamWorkspaceMode | undefined;
+  readonly prompt: string;
+}): boolean {
+  return (
+    input.deskContainer &&
+    input.prompt.trim() !== "" &&
+    (input.mode === undefined || (input.mode !== "solo" && input.mode !== "team"))
+  );
+}
+
+/**
+ * Whether a composer send context carries anything beyond the prompt text. Team delivery
+ * (C13) only moves text, so a parked draft with such content keeps confirm blocked while
+ * skip still delivers the whole original single-player draft.
+ */
+export function deskSendContextHasNonTextContent(context: {
+  readonly images: ReadonlyArray<unknown>;
+  readonly files: ReadonlyArray<unknown>;
+  readonly terminalContexts: ReadonlyArray<unknown>;
+  readonly previewAnnotations: ReadonlyArray<unknown>;
+  readonly reviewComments: ReadonlyArray<unknown>;
+  readonly threadContexts: ReadonlyArray<unknown>;
+  readonly environmentContexts: ReadonlyArray<unknown>;
+}): boolean {
+  return (
+    context.images.length > 0 ||
+    context.files.length > 0 ||
+    context.terminalContexts.length > 0 ||
+    context.previewAnnotations.length > 0 ||
+    context.reviewComments.length > 0 ||
+    context.threadContexts.length > 0 ||
+    context.environmentContexts.length > 0
+  );
+}
 
 /** A desk command run as the team surface sees it: the receipt revision, or the server's error. */
 export type DeskCommandOutcome =

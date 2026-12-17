@@ -6,7 +6,7 @@ import {
   TrashIcon,
   TriangleAlertIcon,
 } from "lucide-react";
-import { useState } from "react";
+import { useState, useRef } from "react";
 import { T, useGT } from "gt-react";
 
 import type { EnvironmentId, ProjectId, Roster } from "@t3tools/contracts";
@@ -43,6 +43,11 @@ export type TeamSetupProps = {
   readonly room: string;
   /** The pending original request, held until the user confirms or skips. */
   readonly pendingPrompt: string | null;
+  /**
+   * True when the parked draft carries attachments or context. Team delivery does not
+   * support them yet, so confirm stays blocked and skip keeps the full draft.
+   */
+  readonly pendingHasNonTextContent: boolean;
   /** Candidates projected from this machine's local providers; never hard-coded. */
   readonly candidates: ReadonlyArray<DeskCandidate>;
   /** True while the environment config (and therefore the candidate list) is still loading. */
@@ -147,6 +152,8 @@ export default function TeamSetup(props: TeamSetupProps) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [draftSaved, setDraftSaved] = useState(false);
+  // Synchronous in-flight latch: two Enter presses in one frame must not double-submit.
+  const busyRef = useRef(false);
 
   const readyInstances = new Set(
     props.candidates
@@ -155,7 +162,7 @@ export default function TeamSetup(props: TeamSetupProps) {
   );
   const draft: DeskRosterDraft = { members, leader };
   const problem = rosterDraftProblem(draft, readyInstances);
-  const canConfirm = problem === null && !props.loading && !busy;
+  const canConfirm = problem === null && !props.loading && !busy && !props.pendingHasNonTextContent;
 
   const updateMember = (index: number, patch: Partial<DeskRosterDraftMember>) =>
     setMembers((previous) =>
@@ -190,11 +197,13 @@ export default function TeamSetup(props: TeamSetupProps) {
   };
 
   const confirm = async () => {
-    if (!canConfirm) return;
+    if (!canConfirm || busyRef.current) return;
+    busyRef.current = true;
     const roster = rosterFromDraft(draft);
     setBusy(true);
     setError(null);
     const outcome = await props.choose({ choice: "confirm", roster });
+    busyRef.current = false;
     setBusy(false);
     if (outcome.ok) {
       props.onConfirmed(roster, outcome.revision);
@@ -204,10 +213,12 @@ export default function TeamSetup(props: TeamSetupProps) {
   };
 
   const skip = async () => {
-    if (busy || props.loading) return;
+    if (busy || props.loading || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     const outcome = await props.choose({ choice: "skip" });
+    busyRef.current = false;
     setBusy(false);
     if (outcome.ok) {
       props.onSkipped(outcome.revision);
@@ -217,13 +228,15 @@ export default function TeamSetup(props: TeamSetupProps) {
   };
 
   const saveDraft = async () => {
-    if (busy || props.loading) return;
+    if (busy || props.loading || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError(null);
     setDraftSaved(false);
     const outcome = await props.saveDraft(
       JSON.stringify({ members, leader, project: props.projectTitle }),
     );
+    busyRef.current = false;
     setBusy(false);
     if (outcome.ok) {
       setDraftSaved(true);
@@ -266,6 +279,26 @@ export default function TeamSetup(props: TeamSetupProps) {
             <p className="mt-1 break-words text-sm text-foreground">{props.pendingPrompt}</p>
           </div>
         )}
+
+        {props.pendingHasNonTextContent ? (
+          <div
+            role="alert"
+            className="flex items-start gap-2 rounded-xl border border-border bg-card px-4 py-3"
+          >
+            <TriangleAlertIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <div className="flex flex-col gap-1">
+              <p className="text-sm font-medium text-foreground">
+                <T>Attachments and context are not delivered to the team yet.</T>
+              </p>
+              <p className="text-sm text-muted-foreground">
+                <T>
+                  Team confirm is disabled for this message. Skip keeps the whole message, including
+                  attachments and context, on the single-player path.
+                </T>
+              </p>
+            </div>
+          </div>
+        ) : null}
 
         {view === "entries" ? (
           <>
@@ -579,6 +612,15 @@ export default function TeamSetup(props: TeamSetupProps) {
                 {rosterProblemLabel(problem)}
               </p>
             )}
+            {props.pendingHasNonTextContent ? (
+              <p className="flex items-start gap-2 text-sm text-muted-foreground">
+                <TriangleAlertIcon className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                <T>
+                  Confirm is disabled because this message has attachments or context. Skip keeps
+                  them on the single-player path.
+                </T>
+              </p>
+            ) : null}
             {draftSaved ? (
               <p aria-live="polite" className="flex items-center gap-2 text-sm text-foreground">
                 <CircleCheckIcon className="size-4" aria-hidden="true" />
@@ -587,7 +629,11 @@ export default function TeamSetup(props: TeamSetupProps) {
             ) : null}
             {errorRow}
             <div className="flex flex-wrap items-center gap-2">
-              <Button onClick={() => void confirm()} disabled={!canConfirm}>
+              <Button
+                onClick={() => void confirm()}
+                disabled={!canConfirm}
+                aria-disabled={props.pendingHasNonTextContent ? true : undefined}
+              >
                 <T>Confirm team</T>
               </Button>
               <Button
