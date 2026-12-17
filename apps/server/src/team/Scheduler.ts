@@ -181,6 +181,8 @@ export type DispatchRequest = {
   readonly creationSource: OrchestrationV2CreationSource;
   /** A client-edited manual breakdown; the planner is skipped when one is provided. */
   readonly plannedTasks?: readonly TeamStore.NewTask[];
+  /** Resolved recipients; narrows planning and owns the manual breakdown. */
+  readonly recipients?: readonly string[];
 };
 
 export type StartedTask = { readonly task: TeamStore.TaskRecord; readonly writeMode: WriteMode };
@@ -273,6 +275,8 @@ export class DeskIsolationProvisioner extends Context.Service<
   {
     readonly provision: (input: {
       readonly projectId: ProjectId;
+      readonly workspace: string;
+      readonly room: string;
       readonly taskId: string;
       readonly member: string;
       readonly attempt: number;
@@ -437,6 +441,16 @@ const make = Effect.gen(function* () {
       }
       // B7 isolation ruling: a writing task without an isolated target never touches the shared tree.
       const writeMode = chooseWriteMode(isolation, task.files);
+      // The file lease is taken before provisioning: a conflicted task never orphans a
+      // worktree, and an active lease is re-acquired (not queued) on later drains.
+      const leaseState = yield* leases.acquire(
+        { workspace: request.scope.workspace, room: request.scope.room, taskId: id },
+        task.files,
+      );
+      if (leaseState === "queued") {
+        queued.push(id);
+        continue;
+      }
       let branch = request.branch;
       let worktreePath = request.worktreePath;
       if (writeMode !== "direct" && worktreePath === null) {
@@ -445,6 +459,8 @@ const make = Effect.gen(function* () {
         const provisioned = Option.isSome(provisioner)
           ? yield* provisioner.value.provision({
               projectId: request.projectId,
+              workspace: request.scope.workspace,
+              room: request.scope.room,
               taskId: id,
               member: task.member,
               attempt: task.attempt,
@@ -456,14 +472,6 @@ const make = Effect.gen(function* () {
         }
         branch = provisioned.branch;
         worktreePath = provisioned.worktreePath;
-      }
-      const leaseState = yield* leases.acquire(
-        { workspace: request.scope.workspace, room: request.scope.room, taskId: id },
-        task.files,
-      );
-      if (leaseState === "queued") {
-        queued.push(id);
-        continue;
       }
       const result = yield* store.claimTaskAndReserve(
         claimInputFor(request, task, branch, worktreePath),
@@ -500,7 +508,7 @@ const make = Effect.gen(function* () {
 
   const dispatch = Effect.fn("Scheduler.dispatch")(function* (request: DispatchRequest) {
     const memberIds = request.members.map((member) => member.id);
-    if (isSimple(request.text)) {
+    if (request.plannedTasks === undefined && isSimple(request.text)) {
       // The direct path is read-only (no file claims, no writes), so it bypasses policy and file
       // leases by construction; the delivery itself still goes through B8 ownership checks.
       const target = directDeliveryTarget(memberIds, request.leader);
@@ -526,16 +534,23 @@ const make = Effect.gen(function* () {
         delivered: result.status === "sent" || result.status === "replayed",
       };
     }
+    // Resolved recipients narrow the planning scope and own the manual breakdown, so an
+    // auto-routing pick is honored instead of an arbitrary first member.
+    const targetIds =
+      request.recipients === undefined
+        ? memberIds
+        : memberIds.filter((id) => request.recipients!.includes(id));
+    const owner = request.recipients?.[0] ?? request.leader;
     const planned =
       request.plannedTasks !== undefined
         ? ({ tasks: request.plannedTasks } satisfies PlannerBreakdown)
         : yield* planner.plan({
             text: request.text,
-            members: memberIds,
-            leader: request.leader,
+            members: targetIds,
+            leader: owner,
           });
-    const breakdown = planned ?? manualBreakdown(request.text, memberIds, request.leader);
-    const problem = validateBreakdown(breakdown.tasks, memberIds);
+    const breakdown = planned ?? manualBreakdown(request.text, targetIds, owner);
+    const problem = validateBreakdown(breakdown.tasks, targetIds);
     if (problem !== null) return yield* new SchedulerValidationError({ problem });
     yield* store.createTasks(request.scope, breakdown.tasks);
     const graph = yield* drain(request);

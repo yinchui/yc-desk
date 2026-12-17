@@ -522,24 +522,55 @@ const make = Effect.gen(function* () {
         const body = yield* decodeDeskActionBody("post", input.body).pipe(
           Effect.mapError(toDeskError),
         );
-        // The request is recorded first; delivery failures never undo it and the original
-        // delivery rows recover later (Recovery.recover).
+        const hasBreakdown = body.tasks !== undefined;
+        const record = yield* store.setup(workspace);
+        const roster =
+          record === undefined || record.mode !== "team" ? null : decodeStoredRoster(record.roster);
+        // Deterministic breakdown validation runs BEFORE the request is recorded, so a bad
+        // graph surfaces as a DeskError, the pending receipt is cleaned up, and a corrected
+        // retry with the same requestId re-runs instead of conflicting with a parked request.
+        if (hasBreakdown) {
+          if (body.tasks.length === 0) {
+            return yield* deskFailure("plan", "A post with tasks must include at least one task.");
+          }
+          const allowed =
+            roster === null
+              ? [
+                  ...new Set(
+                    body.tasks.flatMap((task) => [
+                      task.member,
+                      ...(task.reviewer === null ? [] : [task.reviewer]),
+                    ]),
+                  ),
+                ]
+              : roster.members.map((member) => member.id);
+          const problem = validateBreakdown(
+            body.tasks.map((task) => ({
+              id: task.id,
+              title: task.title,
+              member: task.member,
+              deps: task.deps,
+              reviewer: task.reviewer,
+              files: task.files,
+            })),
+            allowed,
+          );
+          if (problem !== null) {
+            return yield* deskFailure("graph", `Task breakdown is invalid: ${problem}.`);
+          }
+        }
+        // The request is recorded first; transient delivery failures never undo it and the
+        // original delivery rows recover later (Recovery.recover).
         const state = yield* store.post(scope, input.requestId, encodeJsonString(body));
         if (state === "replayed") return yield* receipt();
-        const record = yield* store.setup(workspace);
         if (record === undefined || record.mode !== "team") {
           // `new` only parks the request; `solo` keeps the existing single-person path.
           return yield* receipt();
         }
-        const roster = decodeStoredRoster(record.roster);
         if (roster === null) {
           return yield* deskFailure("state", `Workspace ${workspace} has no valid roster.`);
         }
         const memberIds = roster.members.map((member) => member.id);
-        const hasBreakdown = body.tasks !== undefined;
-        if (hasBreakdown && body.tasks.length === 0) {
-          return yield* deskFailure("plan", "A post with tasks must include at least one task.");
-        }
         const resolved = route({
           members: memberIds,
           to: expandAll(body.to, memberIds),
@@ -560,30 +591,13 @@ const make = Effect.gen(function* () {
         const recipients = targets ?? [];
         const modelSelection = body.modelSelection ?? (yield* defaultModelSelection());
         if (modelSelection === null) return yield* receipt();
-        const delivery = Effect.gen(function* () {
-          // Note: simple posts deliver to every resolved recipient, while Scheduler's own
-          // direct path targets only the leader/single member; and isSimple's <=200-char
-          // '?' heuristic classifies the text as a read-only direct delivery (B9's rule) —
-          // a short imperative question could pass as "simple". C13+ may refine the heuristic.
-          if (hasBreakdown) {
-            // Client-edited manual breakdown: validated against the same-room roster (members,
-            // reviewers, ids, deps, cycles) then dispatched as a task graph with the planner
-            // skipped; policy and file leases still run in the scheduler.
-            const problem = validateBreakdown(
-              body.tasks.map((task) => ({
-                id: task.id,
-                title: task.title,
-                member: task.member,
-                deps: task.deps,
-                reviewer: task.reviewer,
-                files: task.files,
-              })),
-              memberIds,
-            );
-            if (problem !== null) {
-              return yield* deskFailure("graph", `Task breakdown is invalid: ${problem}.`);
-            }
-            yield* scheduler.dispatch({
+        if (hasBreakdown) {
+          // The validated breakdown dispatches as a task graph (planner skipped, policy and
+          // file leases still enforced). Deterministic graph errors (e.g. a createTasks id
+          // conflict) propagate: the recorded request is still pending and never delivered,
+          // so it is removed and a corrected retry can re-run.
+          const outcome = yield* scheduler
+            .dispatch({
               scope,
               text: body.text,
               members: memberRefs(roster),
@@ -596,9 +610,28 @@ const make = Effect.gen(function* () {
               createdBy: "user",
               creationSource: "web",
               plannedTasks: body.tasks,
-            });
-          } else if (Scheduler.isSimple(body.text)) {
-            yield* Effect.forEach(
+            })
+            .pipe(
+              Effect.map(() => ({ kind: "ok" as const })),
+              Effect.catch((error) => Effect.succeed({ kind: "error" as const, error })),
+            );
+          if (outcome.kind === "error") {
+            yield* sql`
+              DELETE FROM yc_request
+              WHERE workspace = ${workspace} AND room = ${scope.room}
+                AND id = ${input.requestId} AND state = 'pending'`.pipe(
+              Effect.catch(() => Effect.void),
+            );
+            return yield* Effect.fail(toDeskError(outcome.error));
+          }
+          return yield* receipt();
+        }
+        // Note: simple posts deliver to every resolved recipient, while Scheduler's own
+        // direct path targets only the leader/single member; and isSimple's <=200-char
+        // '?' heuristic classifies the text as a read-only direct delivery (B9's rule) —
+        // a short imperative question could pass as "simple". C13+ may refine the heuristic.
+        const delivery = Scheduler.isSimple(body.text)
+          ? Effect.forEach(
               recipients,
               (member) =>
                 bridge.deliver({
@@ -617,23 +650,24 @@ const make = Effect.gen(function* () {
                   creationSource: "web",
                 }),
               { discard: false },
-            );
-          } else {
-            yield* scheduler.dispatch({
-              scope,
-              text: body.text,
-              members: memberRefs(roster),
-              leader: roster.leader,
-              environmentId,
-              projectId,
-              modelSelection,
-              branch: null,
-              worktreePath: null,
-              createdBy: "user",
-              creationSource: "web",
-            });
-          }
-        });
+            ).pipe(Effect.asVoid)
+          : scheduler
+              .dispatch({
+                scope,
+                text: body.text,
+                members: memberRefs(roster),
+                leader: roster.leader,
+                environmentId,
+                projectId,
+                modelSelection,
+                branch: null,
+                worktreePath: null,
+                createdBy: "user",
+                creationSource: "web",
+                // Auto-routing picks own the manual breakdown instead of members[0].
+                recipients,
+              })
+              .pipe(Effect.asVoid);
         yield* delivery.pipe(
           Effect.catch(() =>
             Effect.logWarning("Team post recorded but delivery failed; recovery will reconcile."),
