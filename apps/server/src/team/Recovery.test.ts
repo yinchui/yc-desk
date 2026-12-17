@@ -81,12 +81,19 @@ type FakeThread = {
 
 type FakeRun = { readonly id: string; readonly status: string };
 
+type ThreadCreate = {
+  readonly branch: string | null;
+  readonly worktreePath: string | null;
+  readonly toolOverrides: unknown;
+};
+
 type FakeState = {
   readonly receipts: Set<string>;
   readonly threads: Map<string, FakeThread>;
   readonly runByCommand: Map<string, string>;
   readonly runs: Map<string, FakeRun>;
   readonly threadByRun: Map<string, string>;
+  readonly threadCreates: ThreadCreate[];
   sendCalls: number;
   startCalls: number;
   createCalls: number;
@@ -102,6 +109,7 @@ const makeFakeState = (): FakeState => ({
   runByCommand: new Map(),
   runs: new Map(),
   threadByRun: new Map(),
+  threadCreates: [],
   sendCalls: 0,
   startCalls: 0,
   createCalls: 0,
@@ -149,6 +157,9 @@ const makeFakeTm = (state: FakeState) => {
       readonly projectId: string;
       readonly interactionMode: string;
       readonly runtimeMode: string;
+      readonly branch?: string | null;
+      readonly worktreePath?: string | null;
+      readonly toolOverrides?: unknown;
     }) => {
       if (command.type === "thread.create" && !state.receipts.has(command.commandId)) {
         state.receipts.add(command.commandId);
@@ -158,6 +169,11 @@ const makeFakeTm = (state: FakeState) => {
           interactionMode: command.interactionMode,
           runtimeMode: command.runtimeMode,
           deletedAt: null,
+        });
+        state.threadCreates.push({
+          branch: command.branch ?? null,
+          worktreePath: command.worktreePath ?? null,
+          toolOverrides: command.toolOverrides,
         });
       }
       return Effect.succeed({ sequence: 0, storedEvents: [] });
@@ -423,6 +439,22 @@ it.effect("B11 重复暂停与重复取消幂等", () => {
   );
 });
 
+it.effect("B11 取消未运行任务返回 not-running 而非 terminal", () => {
+  const state = makeFakeState();
+  const provide = makeProvide(state);
+  return provide(
+    Effect.gen(function* () {
+      const store = yield* TeamStore.TeamStore;
+      const recovery = yield* Recovery.Recovery;
+      yield* store.createTasks(SCOPE, [newTask()]);
+
+      const cancelled = yield* recovery.cancel({ ...recoveryScope(), taskId: "a" });
+      assert.equal(cancelled.kind, "not-running");
+      assert.equal(state.interruptCalls.length, 0);
+    }),
+  );
+});
+
 it.effect("B11 中断失败无暂停能力时如实报告仍在运行", () => {
   const state = makeFakeState();
   state.interruptError = new Error("provider cannot interrupt");
@@ -441,6 +473,27 @@ it.effect("B11 中断失败无暂停能力时如实报告仍在运行", () => {
         (yield* leases.check({ workspace: SCOPE.workspace, room: SCOPE.room, taskId: "a" }))!.state,
         "active",
       );
+    }),
+  );
+});
+
+it.effect("B11 归属校验失败不被吞为 still-running", () => {
+  const state = makeFakeState();
+  const provide = makeProvide(state);
+  return provide(
+    Effect.gen(function* () {
+      const store = yield* TeamStore.TeamStore;
+      const leases = yield* FileLeaseStore.FileLeaseStore;
+      const recovery = yield* Recovery.Recovery;
+      yield* setupRunningTask(store, leases, SCOPE, newTask());
+
+      const result = yield* recovery
+        .pause({ ...recoveryScope(), projectId: ProjectId.make("project:other") })
+        .pipe(Effect.result);
+      assert.isTrue(Result.isFailure(result));
+      if (Result.isFailure(result)) {
+        assert.equal(result.failure._tag, "ThreadBridgeOwnershipError");
+      }
     }),
   );
 });
@@ -633,6 +686,86 @@ it.effect("B11 缺失收据/不确定投递不自动重试也不派发", () => {
         null,
         "uncertain",
       );
+
+      const result = yield* recovery.recover(recoveryScope());
+      assert.equal(result.dispatched, 0);
+      assert.equal(result.uncertain, 1);
+      assert.equal(state.sendCalls, 0);
+    }),
+  );
+});
+
+it.effect("B11 恢复重发保留工作树隔离与工具覆盖元数据", () => {
+  const state = makeFakeState();
+  const provide = makeProvide(state);
+  return provide(
+    Effect.gen(function* () {
+      const store = yield* TeamStore.TeamStore;
+      const recovery = yield* Recovery.Recovery;
+      yield* store.createTasks(SCOPE, [writeTask()]);
+      yield* store.reserve({
+        scope: SCOPE,
+        message: "task:a",
+        text: "A",
+        member: "m1",
+        attempt: 1,
+        thread: memberThreadId(TEST_WORKSPACE, "r", "m1"),
+        command: sendCommandId(TEST_WORKSPACE, "r", "task:a", "m1", 1),
+        projectId: TEST_PROJECT,
+        modelSelection: TEST_MODEL,
+        branch: "main",
+        worktreePath: "D:/worktrees/ws-a",
+        toolOverrides: { mcpServers: { serverA: true } },
+        createdBy,
+        creationSource,
+      });
+
+      const result = yield* recovery.recover(recoveryScope());
+      assert.equal(result.dispatched, 1);
+      assert.equal(state.sendCalls, 1);
+      // The recovered thread.create carried the exact original isolation/tool metadata.
+      assert.equal(state.threadCreates.length, 1);
+      assert.equal(state.threadCreates[0]!.branch, "main");
+      assert.equal(state.threadCreates[0]!.worktreePath, "D:/worktrees/ws-a");
+      assert.deepEqual(state.threadCreates[0]!.toolOverrides, { mcpServers: { serverA: true } });
+    }),
+  );
+});
+
+it.effect("B11 遗留缺失隔离元数据的工作树投递关闭失败", () => {
+  const state = makeFakeState();
+  const provide = makeProvide(state);
+  return provide(
+    Effect.gen(function* () {
+      const store = yield* TeamStore.TeamStore;
+      const sql = yield* SqlClient.SqlClient;
+      const recovery = yield* Recovery.Recovery;
+      yield* store.createTasks(SCOPE, [writeTask()]);
+      yield* store.reserve({
+        scope: SCOPE,
+        message: "task:a",
+        text: "A",
+        member: "m1",
+        attempt: 1,
+        thread: memberThreadId(TEST_WORKSPACE, "r", "m1"),
+        command: sendCommandId(TEST_WORKSPACE, "r", "task:a", "m1", 1),
+        projectId: TEST_PROJECT,
+        modelSelection: TEST_MODEL,
+        branch: "main",
+        worktreePath: "D:/worktrees/ws-a",
+        createdBy,
+        creationSource,
+      });
+      // Simulate a legacy row written before the metadata fields existed.
+      const rows = yield* sql<{ readonly body: string }>`
+        SELECT body FROM yc_event WHERE workspace = ${SCOPE.workspace} AND room = ${SCOPE.room} AND id = 'task:a'`;
+      const legacy = JSON.parse(rows[0]!.body) as Record<string, unknown>;
+      delete legacy.branch;
+      delete legacy.worktreePath;
+      delete legacy.toolOverrides;
+      yield* sql`
+        UPDATE yc_event SET body = ${JSON.stringify(legacy)}
+        WHERE workspace = ${SCOPE.workspace} AND room = ${SCOPE.room} AND id = 'task:a'`;
 
       const result = yield* recovery.recover(recoveryScope());
       assert.equal(result.dispatched, 0);

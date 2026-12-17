@@ -476,6 +476,8 @@ it.effect("B8 收据已存在则不再发送", () => {
         command: sendCmd,
         projectId: request.projectId,
         modelSelection: request.modelSelection,
+        branch: request.branch,
+        worktreePath: request.worktreePath,
         createdBy: request.createdBy,
         creationSource: request.creationSource,
       });

@@ -5,6 +5,7 @@ import {
   type OrchestrationV2CreationSource,
   type ProjectId,
   ThreadId,
+  type ThreadToolOverrides,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -93,6 +94,10 @@ export type ReserveDeliveryInput = {
   readonly command: string;
   readonly projectId: ProjectId;
   readonly modelSelection: ModelSelection;
+  /** Thread creation metadata needed to rebuild an isolated thread on recovery. */
+  readonly branch?: string | null;
+  readonly worktreePath?: string | null;
+  readonly toolOverrides?: ThreadToolOverrides;
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
 };
@@ -495,6 +500,9 @@ export class TeamStore extends Context.Service<
         readonly state: DeliveryState;
         readonly run: string | null;
         readonly input: ThreadManagementSendInput;
+        readonly branch: string | null | undefined;
+        readonly worktreePath: string | null | undefined;
+        readonly toolOverrides: ThreadToolOverrides | undefined;
       }[],
       TeamStoreError
     >;
@@ -724,6 +732,9 @@ const make = Effect.gen(function* () {
             modelSelection: input.modelSelection,
             createdBy: input.createdBy,
             creationSource: input.creationSource,
+            branch: input.branch ?? null,
+            worktreePath: input.worktreePath ?? null,
+            ...(input.toolOverrides === undefined ? {} : { toolOverrides: input.toolOverrides }),
           }),
         );
         return { reserved, binding };
@@ -731,7 +742,10 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const readTicket = Effect.fn("TeamStore.readTicket")(function* (key: Attempt, command: string) {
+  const readDeliveryRecord = Effect.fn("TeamStore.readDeliveryRecord")(function* (
+    key: Attempt,
+    command: string,
+  ) {
     const binding = yield* sql<{ readonly thread: string }>`
       SELECT thread FROM yc_binding
       WHERE workspace = ${key.workspace} AND room = ${key.room} AND member = ${key.member}`;
@@ -759,6 +773,16 @@ const make = Effect.gen(function* () {
       commandId: CommandId.make(command),
       context: decoded,
     });
+    return {
+      input,
+      branch: decoded.branch,
+      worktreePath: decoded.worktreePath,
+      toolOverrides: decoded.toolOverrides,
+    };
+  });
+
+  const readTicket = Effect.fn("TeamStore.readTicket")(function* (key: Attempt, command: string) {
+    const { input } = yield* readDeliveryRecord(key, command);
     return { ...key, input };
   });
 
@@ -1236,6 +1260,9 @@ const make = Effect.gen(function* () {
             modelSelection: input.modelSelection,
             createdBy: input.createdBy,
             creationSource: input.creationSource,
+            branch: input.branch ?? null,
+            worktreePath: input.worktreePath ?? null,
+            ...(input.toolOverrides === undefined ? {} : { toolOverrides: input.toolOverrides }),
           }),
         );
         return { task: claimed, reserved, binding };
@@ -1395,13 +1422,16 @@ const make = Effect.gen(function* () {
             attempt: row.attempt,
             revision: 0,
           };
-          const ticket = yield* readTicket(key, row.command);
+          const record = yield* readDeliveryRecord(key, row.command);
           return {
             key,
             command: row.command,
             state: row.state as DeliveryState,
             run: row.run,
-            input: ticket.input,
+            input: record.input,
+            branch: record.branch,
+            worktreePath: record.worktreePath,
+            toolOverrides: record.toolOverrides,
           };
         }),
       { discard: false },

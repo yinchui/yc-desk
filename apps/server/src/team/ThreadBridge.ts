@@ -344,6 +344,9 @@ const make = Effect.gen(function* () {
       command: sendCmd,
       projectId: request.projectId,
       modelSelection: request.modelSelection,
+      branch: request.branch,
+      worktreePath: request.worktreePath,
+      ...(request.toolOverrides === undefined ? {} : { toolOverrides: request.toolOverrides }),
       createdBy: request.createdBy,
       creationSource: request.creationSource,
     });

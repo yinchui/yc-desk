@@ -111,7 +111,8 @@ export type RecoverInput = RecoveryScope;
 export type PauseTaskOutcome =
   | { readonly id: string; readonly kind: "stopping" }
   | { readonly id: string; readonly kind: "terminal" }
-  | { readonly id: string; readonly kind: "still-running" };
+  | { readonly id: string; readonly kind: "still-running" }
+  | { readonly id: string; readonly kind: "not-running" };
 
 export type PauseResult = {
   /** False when the room was already paused (idempotent no-op). */
@@ -152,6 +153,9 @@ const isSameSessionRecoveryError = (error: unknown): boolean =>
   Predicate.isTagged(error, "AcpRequestError") ||
   Predicate.isTagged(error, "ProviderAdapterResumeThreadError");
 
+const isOwnershipError = Schema.is(ThreadBridge.ThreadBridgeOwnershipError);
+
+/** Fail-closed reauthorization context: L1 (each-write approval) and no provider enforcement. */
 const DEFAULT_REAUTHORIZE: ReauthorizeContext = {
   level: 1,
   provider: { runtimeMode: false, toolAllowlist: false, resourceBounds: false },
@@ -234,6 +238,10 @@ const make = Effect.gen(function* () {
           operation: "pause",
         });
       }
+      // Ownership/scope failures are real errors, not "still running"; surface them.
+      if (isOwnershipError(result.error)) {
+        return yield* result.error;
+      }
       // No interrupt capability, or the provider refused: report the truth, never claim success.
       return { id: task.id, kind: "still-running" as const };
     }
@@ -276,7 +284,7 @@ const make = Effect.gen(function* () {
     if (task.state !== "claimed" && task.state !== "running") {
       return task.state === "stopping"
         ? { id: task.id, kind: "stopping" as const }
-        : { id: task.id, kind: "terminal" as const };
+        : { id: task.id, kind: "not-running" as const };
     }
     return yield* interruptOne(input, task);
   });
@@ -326,6 +334,18 @@ const make = Effect.gen(function* () {
     return yield* store.reassignTask(input.scope, input.taskId, input.revision, input.member);
   });
 
+  const requiresIsolationMetadata = Effect.fnUntraced(function* (
+    scope: TeamStore.TeamScope,
+    message: string,
+  ) {
+    if (!message.startsWith("task:")) return false;
+    const task = yield* store
+      .readTask(scope, message.slice("task:".length))
+      .pipe(Effect.orElseSucceed(() => undefined));
+    // A missing/corrupt task is treated as isolation-required: fail closed rather than dispatch.
+    return task === undefined || task.files.some((claim) => claim.write);
+  });
+
   const recover = Effect.fn("Recovery.recover")(function* (input: RecoverInput) {
     const deliveries = yield* store.readDeliveries(input.scope);
     let dispatched = 0;
@@ -355,6 +375,15 @@ const make = Effect.gen(function* () {
             uncertain += 1;
             break;
           }
+          // A write-task delivery whose isolation metadata was lost must not fall back to a
+          // shared tree: reconstructing a plain non-isolated thread would void B7 isolation.
+          if (
+            (delivery.branch === undefined || delivery.worktreePath === undefined) &&
+            (yield* requiresIsolationMetadata(input.scope, delivery.key.message))
+          ) {
+            uncertain += 1;
+            break;
+          }
           const request: ThreadBridge.DeliverRequest = {
             environmentId: input.environmentId,
             workspace: delivery.key.workspace,
@@ -365,8 +394,11 @@ const make = Effect.gen(function* () {
             attempt: delivery.key.attempt,
             projectId: delivery.input.projectId,
             modelSelection,
-            branch: null,
-            worktreePath: null,
+            branch: delivery.branch ?? null,
+            worktreePath: delivery.worktreePath ?? null,
+            ...(delivery.toolOverrides === undefined
+              ? {}
+              : { toolOverrides: delivery.toolOverrides }),
             createdBy: delivery.input.createdBy,
             creationSource: delivery.input.creationSource,
           };

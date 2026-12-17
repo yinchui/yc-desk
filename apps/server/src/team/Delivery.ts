@@ -7,6 +7,7 @@ import {
   OrchestrationV2CreationSource,
   ProjectId,
   ThreadId,
+  ThreadToolOverrides,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
@@ -103,8 +104,9 @@ export const sendMessageId = (
 
 /**
  * The public `yc_event` body for one posted message, shared by every recipient delivery. It
- * carries only the send context needed to reconstruct the input: the text, the project, the
- * model, and the real provenance. Tokens, native login info and private tool logs never reach it.
+ * carries the send context plus thread creation metadata (branch/worktree/tool overrides) so an
+ * isolated thread can be rebuilt on recovery. Tokens and private tool logs never reach it. The
+ * three metadata fields are optional so legacy rows decode to `undefined`, distinct from `null`.
  */
 export const DeliveryEventBody = Schema.Struct({
   type: Schema.Literal("delivery"),
@@ -114,6 +116,9 @@ export const DeliveryEventBody = Schema.Struct({
   modelSelection: ModelSelection,
   createdBy: OrchestrationV2Actor,
   creationSource: OrchestrationV2CreationSource,
+  branch: Schema.optional(Schema.NullOr(Schema.String)),
+  worktreePath: Schema.optional(Schema.NullOr(Schema.String)),
+  toolOverrides: Schema.optional(ThreadToolOverrides),
 });
 export type DeliveryEventBody = typeof DeliveryEventBody.Type;
 
