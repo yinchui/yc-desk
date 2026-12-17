@@ -34,7 +34,9 @@ import {
   type DeskCommandOutcome,
   type PendingOriginalMessage,
 } from "./SetupView";
+import { applyStopReceipt, mergeTaskSnapshots } from "./Board";
 import TeamConversation from "./TeamConversation";
+import TaskBoard from "./TaskBoard";
 
 export type TeamShellProps = {
   readonly environmentId: EnvironmentId;
@@ -66,6 +68,8 @@ export type TeamShellProps = {
     requestId: string,
   ) => Promise<DeskCommandOutcome>;
   readonly onReconfigure: () => void;
+  /** Re-reads the desk.setup snapshot after a task version conflict on the board. */
+  readonly onRefreshTasks: () => void;
 };
 
 const ACTIVE_TASK_STATES: ReadonlySet<string> = new Set(["claimed", "running", "stopping"]);
@@ -95,6 +99,10 @@ function availabilityLabel(availability: DeskCandidateAvailability) {
 export default function TeamShell(props: TeamShellProps) {
   const gt = useGT();
   const workspace = teamWorkspaceKey(props.environmentId, props.projectId);
+  const [view, setView] = useState<"conversation" | "board">("conversation");
+  // The board mounts on first open, then stays mounted (hidden) so its selection and
+  // the conversation's subscription both survive the toggle without duplicate controls.
+  const [boardMounted, setBoardMounted] = useState(false);
   const [panelExpanded, setPanelExpanded] = useState(true);
   const [draftText, setDraftText] = useState("");
   const [tags, setTags] = useState<ReadonlyArray<string>>([]);
@@ -184,10 +192,18 @@ export default function TeamShell(props: TeamShellProps) {
       newDeskRequestId(),
     );
     if (outcome.ok) {
-      useTeamWorkspaceStore.getState().setTaskState(workspace, task.id, "stopping");
+      // The receipt projection bumps the revision, so a stale snapshot can never roll it back.
+      useTeamWorkspaceStore
+        .getState()
+        .setTasks(workspace, mergeTaskSnapshots(props.tasks, [applyStopReceipt(task)]));
     } else {
       setError(`${memberName}: ${outcome.message}`);
     }
+  };
+
+  /** Board receipts land here: one projected task, merged only over a lower revision. */
+  const updateTask = (task: DeskTaskSnapshot) => {
+    useTeamWorkspaceStore.getState().setTasks(workspace, mergeTaskSnapshots(props.tasks, [task]));
   };
 
   const pauseTeam = async () => {
@@ -364,12 +380,63 @@ export default function TeamShell(props: TeamShellProps) {
             )}
           </Button>
           <h1 className="truncate text-sm font-semibold">
-            <T>Team conversation</T>
+            {view === "conversation" ? <T>Team conversation</T> : <T>Task board</T>}
           </h1>
+          <div
+            role="tablist"
+            aria-label={gt`Team views`}
+            className="ml-auto flex items-center gap-1"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={view === "conversation"}
+              onClick={() => setView("conversation")}
+              className={cn(
+                "rounded-lg px-3 py-1.5 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                view === "conversation"
+                  ? "bg-accent text-foreground"
+                  : "text-muted-foreground hover:bg-accent/50",
+              )}
+            >
+              <T>Conversation</T>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={view === "board"}
+              onClick={() => {
+                setBoardMounted(true);
+                setView("board");
+              }}
+              className={cn(
+                "rounded-lg px-3 py-1.5 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                view === "board"
+                  ? "bg-accent text-foreground"
+                  : "text-muted-foreground hover:bg-accent/50",
+              )}
+            >
+              <T>Board</T>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-disabled="true"
+              disabled
+              className="cursor-not-allowed rounded-lg px-3 py-1.5 text-sm text-muted-foreground/60"
+            >
+              <T>Workflow</T>
+            </button>
+          </div>
         </header>
 
         <div className="flex min-h-0 flex-1 justify-center">
-          <div className="flex w-full max-w-[900px] flex-col">
+          <div
+            className={cn(
+              "w-full max-w-[900px] flex-col",
+              view === "conversation" ? "flex" : "hidden",
+            )}
+          >
             <TeamConversation
               key={props.projectId}
               environmentId={props.environmentId}
@@ -382,9 +449,36 @@ export default function TeamShell(props: TeamShellProps) {
               onLocateMember={setHighlightedMemberId}
             />
           </div>
+          {!boardMounted ? null : (
+            <div
+              className={cn(
+                "min-h-0 w-full max-w-[900px] flex-col",
+                view === "board" ? "flex" : "hidden",
+              )}
+            >
+              <TaskBoard
+                roster={props.roster}
+                candidates={props.candidates}
+                tasks={props.tasks}
+                paused={props.paused}
+                policy={props.policy}
+                deskRun={props.deskRun}
+                onTaskUpdated={updateTask}
+                onConflict={() => props.onRefreshTasks()}
+                onPausedChanged={(paused) =>
+                  useTeamWorkspaceStore.getState().setPaused(workspace, paused)
+                }
+              />
+            </div>
+          )}
         </div>
 
-        <div className="flex justify-center border-t border-border px-4 py-3">
+        <div
+          className={cn(
+            "border-t border-border px-4 py-3",
+            view === "conversation" ? "flex justify-center" : "hidden",
+          )}
+        >
           <div className="flex w-full max-w-[900px] flex-col gap-2">
             {props.deliveryPending === null ? null : (
               <div

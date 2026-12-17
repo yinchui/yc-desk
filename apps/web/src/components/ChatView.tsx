@@ -89,6 +89,7 @@ import { canMoveThreadWorkspaceAtom } from "../state/threadWorkspace";
 import { MissingWorkspaceWarning } from "./chat/ThreadWorkspaceDialog";
 import { ChatBannerLane } from "./chat/ChatBannerLane";
 import * as Cause from "effect/Cause";
+import { mergeTaskSnapshots } from "./team/Board";
 import TeamSetup from "./team/TeamSetup";
 import TeamShell from "./team/TeamShell";
 import {
@@ -3607,6 +3608,9 @@ export default function ChatView(props: ChatViewProps) {
     label: "YC Desk command",
     reportFailure: false,
   });
+  // A board version conflict bumps this key, which re-runs the deskSetup query through a
+  // fresh atom-family entry and re-merges the server's task snapshot below.
+  const [deskSetupRefreshKey, setDeskSetupRefreshKey] = useState(0);
   // A mount-unique query key (the server drops unknown query fields when decoding) makes the
   // hydration snapshot fresh per mount instead of reusing a cached one from an earlier view.
   const [deskSetupKey] = useState(() => newDeskRequestId());
@@ -3618,18 +3622,25 @@ export default function ChatView(props: ChatViewProps) {
           input: {
             projectId: activeProject.id,
             room: DESK_DEFAULT_ROOM,
-            key: deskSetupKey,
+            key: `${deskSetupKey}:${deskSetupRefreshKey}`,
           } as Parameters<typeof serverEnvironment.deskSetup>[0]["input"],
         }),
   );
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- rehydrates the team workspace store from the deskSetup snapshot after a reload; hydrate never clobbers a live record
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- rehydrates the team workspace store from the deskSetup snapshot after a reload and re-merges task rows on refresh; hydrate never clobbers a live record and the merge only accepts higher task revisions
   useEffect(() => {
     if (!deskContainer || activeProject === null) return;
     if (!AsyncResult.isSuccess(deskSetupResult)) return;
     const snapshot = deskSetupResult.value;
     if (snapshot.projectId !== activeProject.id) return;
     const workspace = teamWorkspaceKey(environmentId, activeProject.id);
-    useTeamWorkspaceStore.getState().hydrate(workspace, snapshot);
+    const state = useTeamWorkspaceStore.getState();
+    state.hydrate(workspace, snapshot);
+    // Later snapshots (reloads, conflict re-reads) merge only higher task revisions, so the
+    // receipt projections the board and shell already applied are never rolled back.
+    const record = state.workspaces[workspace];
+    if (record !== undefined) {
+      state.setTasks(workspace, mergeTaskSnapshots(record.tasks, snapshot.tasks));
+    }
   }, [deskContainer, activeProject, environmentId, deskSetupResult]);
   const deskCommandErrorText = (error: unknown) => {
     if (
@@ -4396,6 +4407,7 @@ export default function ChatView(props: ChatViewProps) {
           onRetryDelivery={retryDelivery}
           deskRun={deskRun}
           onReconfigure={() => useTeamWorkspaceStore.getState().openSetup(workspaceKey)}
+          onRefreshTasks={() => setDeskSetupRefreshKey((key) => key + 1)}
         />
       );
     }

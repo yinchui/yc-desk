@@ -1793,3 +1793,226 @@ it("C14 成员工具日志默认隐藏且可切换显示", async () => {
   await page.getByRole("button", { name: "Show member tool logs" }).click();
   await expect.element(page.getByText("secret command")).toBeVisible();
 });
+
+// ── C15: the board and the conversation share one task state ────────────────────────────
+
+const deskFailedTask = () => ({
+  id: "t1",
+  title: "Check units",
+  member: "m1",
+  deps: [],
+  reviewer: null,
+  files: [],
+  state: "failed" as const,
+  attempt: 2,
+  revision: 3,
+  artifact: "draft.md",
+  error: "units wrong",
+});
+
+it("C15 从对话切到看板改派成员，返回对话后归属与状态一致", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  // A task delivery row renders under its task's owner, from the same snapshot rows
+  // the board projects: after the reassign receipt both surfaces show the new owner.
+  using _events = answerRpc(WS_METHODS.deskSubscribe, () =>
+    Stream.fromIterable([
+      deskEvent({
+        id: "task:t1",
+        seq: 2,
+        kind: "delivery",
+        body: {
+          type: "delivery",
+          message: "task:t1",
+          text: "work result",
+          projectId: PROJECT_ID,
+          modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          createdBy: "member",
+          creationSource: "web",
+        },
+      }),
+    ]),
+  );
+  await using _app = await renderDeskThread(
+    "thread-c15-reassign",
+    deskTeamSetupSnapshot({ tasks: [deskFailedTask()] }),
+  );
+
+  // The conversation timeline names the current owner from the shared task snapshot.
+  await vi.waitFor(() =>
+    expect(document.querySelector('[data-event-id="task:t1"]')?.textContent).toContain("Checker"),
+  );
+
+  // Board: the failed task sits in attention; the card selects and reassigns to Analyst.
+  await page.getByRole("tab", { name: "Board" }).click();
+  await expect.element(page.getByText("Task board").first()).toBeVisible();
+  await vi.waitFor(() =>
+    expect(countOf('[data-task-column="attention"] [data-task-card="t1"]')).toBe(1),
+  );
+  await page.getByRole("button", { name: /Check units/ }).click();
+  const assignToAnalyst = page.getByRole("button", { name: "Assign to Analyst" });
+  await expect.element(assignToAnalyst).toBeVisible();
+  // Same-owner reassign is a no-op: the current owner's entry is disabled.
+  await expect
+    .element(page.getByRole("button", { name: "Assign to Checker" }))
+    .toHaveAttribute("aria-disabled", "true");
+  await assignToAnalyst.click();
+  await vi.waitFor(() =>
+    expect(deskCommands).toContainEqual(
+      expect.objectContaining({
+        action: "assign",
+        // The workspace revision travels on the command; the attempt is resolved
+        // server-side against the stored task (C12 contract).
+        revision: 2,
+        body: expect.objectContaining({
+          taskId: "t1",
+          memberId: "m2",
+          deps: [],
+          files: [],
+          reviewer: null,
+        }),
+      }),
+    ),
+  );
+  // The receipt projection requeues the task: the card moves to waiting with attempt 3.
+  await vi.waitFor(() =>
+    expect(countOf('[data-task-column="waiting"] [data-task-card="t1"]')).toBe(1),
+  );
+
+  // Back to the conversation: the same store rows name the new owner in the timeline.
+  await page.getByRole("tab", { name: "Conversation" }).click();
+  await expect.element(page.getByText("Team conversation").first()).toBeVisible();
+  await vi.waitFor(() =>
+    expect(document.querySelector('[data-event-id="task:t1"]')?.textContent).toContain("Analyst"),
+  );
+  expect(document.querySelector('[data-event-id="task:t1"]')?.textContent).not.toContain("Checker");
+});
+
+it("C15 重复验收只提交一次 review 且验收后入口消失", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  await using _app = await renderDeskThread(
+    "thread-c15-accept",
+    deskTeamSetupSnapshot({
+      tasks: [{ ...deskFailedTask(), state: "review", artifact: "units.md", error: null }],
+    }),
+  );
+
+  await page.getByRole("tab", { name: "Board" }).click();
+  await expect.element(page.getByText("Task board").first()).toBeVisible();
+  await page.getByRole("button", { name: /Check units/ }).click();
+  const accept = page.getByRole("button", { name: "Accept task" });
+  await expect.element(accept).toBeVisible();
+
+  // Two clicks in one frame: the synchronous latch admits exactly one review command.
+  const acceptElement = accept.element() as HTMLButtonElement;
+  acceptElement.click();
+  acceptElement.click();
+  await vi.waitFor(() =>
+    expect(deskCommands.filter((command) => command.action === "review")).toHaveLength(1),
+  );
+  const review = deskCommands.find((command) => command.action === "review");
+  expect(review).toEqual(
+    expect.objectContaining({
+      action: "review",
+      body: expect.objectContaining({ taskId: "t1", attempt: 2, accepted: true, opinion: "" }),
+    }),
+  );
+  // Accepted: the card lands in done and the accept entry is gone for good.
+  await vi.waitFor(() =>
+    expect(countOf('[data-task-column="done"] [data-task-card="t1"]')).toBe(1),
+  );
+  expect(countOf('button[aria-label="Accept task"]')).toBe(0);
+});
+
+it("C15 失败分支仍可查看错误与成果", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  await using _app = await renderDeskThread(
+    "thread-c15-failed",
+    deskTeamSetupSnapshot({ tasks: [deskFailedTask()] }),
+  );
+
+  await page.getByRole("tab", { name: "Board" }).click();
+  await vi.waitFor(() =>
+    expect(countOf('[data-task-column="attention"] [data-task-card="t1"]')).toBe(1),
+  );
+  // A failed task keeps its error and its artifact visible on the card.
+  await expect.element(page.getByText("units wrong")).toBeVisible();
+  await expect.element(page.getByText("draft.md")).toBeVisible();
+});
+
+it("C15 版本冲突重读 desk.setup 快照并禁用过期动作", async () => {
+  const deskCommands: DeskCommand[] = [];
+  let setup = deskTeamSetupSnapshot({ tasks: [deskFailedTask()] });
+  let setupReads = 0;
+  using _desk = answerRpc(WS_METHODS.deskCommand, (input: DeskCommand) => {
+    deskCommands.push(input);
+    if (input.action === "assign") {
+      // The task moved on the server; the refreshed snapshot serves the new row.
+      setup = deskTeamSetupSnapshot({
+        tasks: [{ ...deskFailedTask(), state: "review", attempt: 3, revision: 5, error: null }],
+      });
+      return Effect.fail(new DeskCommandCoded({ code: "stale", message: "task moved on" }));
+    }
+    return Effect.succeed({ id: input.requestId, revision: 3 });
+  });
+  await using _app = await renderDeskThread(
+    "thread-c15-conflict",
+    deskTeamSetupSnapshot({ tasks: [deskFailedTask()] }),
+  );
+  using _setup = answerRpc(WS_METHODS.deskSetup, () => {
+    setupReads += 1;
+    return Effect.succeed(setup);
+  });
+
+  await page.getByRole("tab", { name: "Board" }).click();
+  await page.getByRole("button", { name: /Check units/ }).click();
+  await page.getByRole("button", { name: "Retry task" }).click();
+
+  // The stale conflict re-reads the setup snapshot and shows the server's message inline.
+  await expect.element(page.getByRole("alert")).toHaveTextContent("task moved on");
+  await vi.waitFor(() => expect(setupReads).toBeGreaterThanOrEqual(1));
+  // The fresh row moved the task to review: the failed-task retry entry is gone and the
+  // review actions replace it; the task was never optimistically claimed as retried.
+  await vi.waitFor(() =>
+    expect(countOf('[data-task-column="review"] [data-task-card="t1"]')).toBe(1),
+  );
+  expect(countOf('button[aria-label="Retry task"]')).toBe(0);
+  await expect.element(page.getByRole("button", { name: "Accept task" })).toBeVisible();
+  expect(
+    deskCommands.filter((command) => command.action === "review" || command.action === "post"),
+  ).toEqual([]);
+});
+
+it("C15 对话与看板切换保留草稿、成员标签与订阅，工作流入口禁用", async () => {
+  const deskCommands: DeskCommand[] = [];
+  using _desk = answerDeskCommands(deskCommands);
+  const subscribes: unknown[] = [];
+  using _events = answerRpc(WS_METHODS.deskSubscribe, (input) => {
+    subscribes.push(input);
+    return Stream.fromIterable([deskHandoffEvent("handoff:h1", 2, "m1", "m2", "hi")]);
+  });
+  await using _app = await renderDeskThread("thread-c15-toggle", deskTeamSetupSnapshot());
+  await vi.waitFor(() => expect(subscribes).toHaveLength(1));
+
+  await userEvent.click(teamEditor());
+  await insertText("keep my draft");
+  await page.getByRole("button", { name: "Mention members" }).click();
+  await page.getByRole("button", { name: "Mention Checker" }).click();
+  await vi.waitFor(() => expect(countOf('[data-member-tag="m1"]')).toBe(1));
+
+  // The board shows the same room; the workflow editor stays a disabled phase-2 entry.
+  await page.getByRole("tab", { name: "Board" }).click();
+  await expect.element(page.getByText("Task board").first()).toBeVisible();
+  await expect
+    .element(page.getByRole("tab", { name: "Workflow" }))
+    .toHaveAttribute("aria-disabled", "true");
+
+  await page.getByRole("tab", { name: "Conversation" }).click();
+  await expect.element(page.getByText("Team conversation").first()).toBeVisible();
+  // The draft, the member tag and the single subscription all survive the round trip.
+  expect((teamEditor().element() as HTMLTextAreaElement).value).toBe("keep my draft");
+  expect(countOf('[data-member-tag="m1"]')).toBe(1);
+  expect(subscribes).toHaveLength(1);
+});
