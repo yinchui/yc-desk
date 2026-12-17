@@ -80,20 +80,6 @@ export class TeamService extends Context.Service<
   }
 >()("t3/team/TeamService") {}
 
-/** A scope-bound facade: `desk.command(input)` / `desk.subscribe(input)` for one session. */
-const bindSession = (
-  service: TeamService["Service"],
-  context: DeskSessionContext,
-): {
-  readonly command: (input: DeskCommand) => Effect.Effect<DeskReceipt, DeskError>;
-  readonly subscribe: (input: DeskCursor) => Stream.Stream<DeskEvent, DeskError>;
-  readonly setup: (input: DeskSetupQuery) => Effect.Effect<DeskSetupSnapshot, DeskError>;
-} => ({
-  command: (input) => service.command(input, context),
-  subscribe: (input) => service.subscribe(input, context),
-  setup: (input) => service.setup(input, context),
-});
-
 const deskErrorValue = (code: string, message: string): DeskError => ({ code, message });
 
 const deskFailure = (code: string, message: string): Effect.Effect<never, DeskError> =>

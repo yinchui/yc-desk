@@ -19,11 +19,6 @@ export function conflict(a: Claim, b: Claim): boolean {
   return (a.write || b.write) && (x.startsWith(y) || y.startsWith(x));
 }
 
-/** True when `claim` conflicts with any claim in `others`. */
-function conflictsAny(claim: Claim, others: readonly Claim[]): boolean {
-  return others.some((other) => conflict(claim, other));
-}
-
 /** Deterministic order: normalized path, then original path, then write flag. */
 export function sortClaims(claims: readonly Claim[]): readonly Claim[] {
   return [...claims].sort((a, b) => {

@@ -144,28 +144,6 @@ export class SchedulerRuntime extends Context.Service<
   }
 >()("t3/team/Scheduler/SchedulerRuntime") {}
 
-const runtimeDefault = {
-  wholeMachineSlots: Effect.fn("SchedulerRuntime.wholeMachineSlots")(function* () {
-    return yield* Effect.succeed(1);
-  }),
-  perInstanceSlots: Effect.fn("SchedulerRuntime.perInstanceSlots")(function* (_instance: string) {
-    return yield* Effect.succeed(1);
-  }),
-  isolationEnforced: Effect.fn("SchedulerRuntime.isolationEnforced")(function* () {
-    return yield* Effect.succeed(true);
-  }),
-  providerCapability: Effect.fn("SchedulerRuntime.providerCapability")(function* (
-    _instance: string,
-  ) {
-    return yield* Effect.succeed({
-      runtimeMode: false,
-      toolAllowlist: false,
-      resourceBounds: false,
-    });
-  }),
-};
-const defaultRuntime = Layer.succeed(SchedulerRuntime, runtimeDefault);
-
 export type DispatchRequest = {
   readonly scope: TeamStore.TeamScope;
   readonly text: string;
@@ -283,13 +261,6 @@ export class DeskIsolationProvisioner extends Context.Service<
     }) => Effect.Effect<IsolationProvision | null, never>;
   }
 >()("t3/team/Scheduler/DeskIsolationProvisioner") {}
-
-/** Fail closed: without a provisioner, a writing task stays awaiting-isolation. */
-const isolationProvisionerUnavailable = Layer.succeed(DeskIsolationProvisioner, {
-  provision: Effect.fn("DeskIsolationProvisioner.unavailable")(function* () {
-    return yield* Effect.succeed(null);
-  }),
-});
 
 const make = Effect.gen(function* () {
   const store = yield* TeamStore.TeamStore;
