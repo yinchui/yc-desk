@@ -980,6 +980,96 @@ it.effect("YC Desk 讨论顾问对篡改线程、无效输出、超时与发送�
   }).pipe(Effect.provide(sqlite)),
 );
 
+it.effect("YC Desk 连续发送两条非问句消息各自生成任务并投递，不因固定 task-1 冲突而丢失", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const sql = yield* SqlClient.SqlClient;
+    const state = makeFakeState();
+    return yield* withStack(
+      state,
+      undefined,
+      Effect.gen(function* () {
+        const service = yield* TeamService.TeamService;
+        yield* seedTeamWorkspace(["m1", "m2"], null);
+        const first = yield* service.command(
+          deskCommandPayload({
+            requestId: "post-a",
+            revision: 0,
+            body: {
+              text: "做一份实验方案",
+              to: ["m1"],
+              auto: false,
+              modelSelection: TEST_MODEL,
+            },
+          }),
+          DESK_CTX,
+        );
+        assert.strictEqual(first.id, "post-a");
+        assert.strictEqual(state.sendCalls, 1);
+        const second = yield* service.command(
+          deskCommandPayload({
+            requestId: "post-b",
+            revision: 0,
+            body: {
+              text: "再补充一份实验方案",
+              to: ["m2"],
+              auto: false,
+              modelSelection: TEST_MODEL,
+            },
+          }),
+          DESK_CTX,
+        );
+        assert.strictEqual(second.id, "post-b");
+        assert.strictEqual(state.sendCalls, 2);
+        const tasks = yield* sql<{ readonly id: string }>`
+          SELECT id FROM yc_task WHERE workspace = ${TEST_WORKSPACE} AND room = ${ROOM}
+          AND id LIKE 'task:%' ORDER BY id`;
+        assert.strictEqual(tasks.length, 2);
+        assert.strictEqual(new Set(tasks.map((row) => row.id)).size, 2);
+        const deliveries = yield* sql<{ readonly msg: string }>`
+          SELECT msg FROM yc_delivery WHERE workspace = ${TEST_WORKSPACE} AND room = ${ROOM}`;
+        assert.strictEqual(deliveries.length, 2);
+        assert.strictEqual(new Set(deliveries.map((row) => row.msg)).size, 2);
+        // A follow-up to the already-busy member queues (never lost) and still publishes an
+        // immediate user-message event so the timeline shows what was sent while it waits.
+        const third = yield* service.command(
+          deskCommandPayload({
+            requestId: "post-c",
+            revision: 0,
+            body: {
+              text: "第三个复杂请求",
+              to: ["m1"],
+              auto: false,
+              modelSelection: TEST_MODEL,
+            },
+          }),
+          DESK_CTX,
+        );
+        assert.strictEqual(third.id, "post-c");
+        assert.strictEqual(state.sendCalls, 2);
+        const queuedTasks = yield* sql<{ readonly id: string }>`
+          SELECT id FROM yc_task WHERE workspace = ${TEST_WORKSPACE} AND room = ${ROOM}
+          AND id LIKE 'task:%'`;
+        assert.strictEqual(queuedTasks.length, 3);
+        const postEvents = yield* sql<{ readonly body: string }>`
+          SELECT body FROM yc_event
+          WHERE workspace = ${TEST_WORKSPACE} AND room = ${ROOM} AND id = 'post:post-c'`;
+        assert.strictEqual(postEvents.length, 1);
+        const postBody = JSON.parse(postEvents[0]!.body) as {
+          readonly type: string;
+          readonly text: string;
+        };
+        assert.strictEqual(postBody.type, "post");
+        assert.strictEqual(postBody.text, "第三个复杂请求");
+        const deliveriesAfterQueue = yield* sql<{ readonly msg: string }>`
+          SELECT msg FROM yc_delivery WHERE workspace = ${TEST_WORKSPACE} AND room = ${ROOM}`;
+        assert.strictEqual(deliveriesAfterQueue.length, 2);
+      }),
+      sql,
+    );
+  }).pipe(Effect.provide(sqlite)),
+);
+
 it.effect("C16 无负责人固定点名只投点名成员；自动路由歧义等待不投递", () =>
   Effect.gen(function* () {
     yield* runMigrations();

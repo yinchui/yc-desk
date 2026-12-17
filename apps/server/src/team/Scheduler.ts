@@ -99,13 +99,23 @@ export function manualBreakdown(
   text: string,
   members: readonly string[],
   leader: string | null,
+  taskIdBase?: string,
 ): PlannerBreakdown {
   const owner = leader ?? members[0] ?? null;
   return {
     tasks:
       owner === null
         ? []
-        : [{ id: "task-1", title: text, member: owner, deps: [], reviewer: leader, files: [] }],
+        : [
+            {
+              id: taskIdBase === undefined ? "task-1" : `${taskIdBase}-1`,
+              title: text,
+              member: owner,
+              deps: [],
+              reviewer: leader,
+              files: [],
+            },
+          ],
   };
 }
 
@@ -147,6 +157,8 @@ export class SchedulerRuntime extends Context.Service<
 export type DispatchRequest = {
   readonly scope: TeamStore.TeamScope;
   readonly text: string;
+  /** The posting command's id: makes per-request task/direct ids unique across repeats. */
+  readonly requestId?: string;
   readonly members: readonly MemberRef[];
   readonly leader: string | null;
   readonly environmentId: EnvironmentId;
@@ -485,7 +497,7 @@ const make = Effect.gen(function* () {
       const target = directDeliveryTarget(memberIds, request.leader);
       if (target === null) return { kind: "direct" as const, delivered: false };
       const direct: TeamStore.TaskRecord = {
-        id: `direct:${hashDirect(request.text)}`,
+        id: `direct:${hashDirect(request.requestId ?? request.text)}`,
         title: request.text,
         member: target,
         deps: [],
@@ -520,7 +532,14 @@ const make = Effect.gen(function* () {
             members: targetIds,
             leader: owner,
           });
-    const breakdown = planned ?? manualBreakdown(request.text, targetIds, owner);
+    const breakdown =
+      planned ??
+      manualBreakdown(
+        request.text,
+        targetIds,
+        owner,
+        request.requestId === undefined ? undefined : `post-${hashDirect(request.requestId)}`,
+      );
     const problem = validateBreakdown(breakdown.tasks, targetIds);
     if (problem !== null) return yield* new SchedulerValidationError({ problem });
     yield* store.createTasks(request.scope, breakdown.tasks);

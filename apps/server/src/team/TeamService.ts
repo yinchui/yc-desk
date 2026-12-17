@@ -756,6 +756,7 @@ const make = Effect.gen(function* () {
             .dispatch({
               scope,
               text: body.text,
+              requestId: input.requestId,
               members: memberRefs(roster),
               leader: roster.leader,
               environmentId,
@@ -789,60 +790,92 @@ const make = Effect.gen(function* () {
         // direct path targets only the leader/single member; and isSimple's <=200-char
         // '?' heuristic classifies the text as a read-only direct delivery (B9's rule) —
         // a short imperative question could pass as "simple". C13+ may refine the heuristic.
-        const delivery = Scheduler.isSimple(body.text)
-          ? Effect.forEach(
-              recipients,
-              (member) =>
-                bridge.deliver({
-                  environmentId,
-                  workspace,
-                  room: scope.room,
-                  // The stable anchor keeps the delivery identity independent of the retry
-                  // requestId, so fresh ids still dedupe through reserve/claim.
-                  message:
-                    body.deliveryFrom === undefined
-                      ? `post:${input.requestId}`
-                      : `post:deliver:${body.deliveryFrom}`,
-                  text: body.text,
-                  member,
-                  attempt: 1,
-                  projectId,
-                  modelSelection,
-                  branch: null,
-                  worktreePath: null,
-                  createdBy: "user",
-                  creationSource: "web",
-                }),
-              { discard: false },
-            ).pipe(Effect.asVoid)
-          : scheduler
-              .dispatch({
-                scope,
-                text: body.text,
-                members: memberRefs(roster),
-                leader: roster.leader,
+        const postEvent = (outcome: Scheduler.DispatchResult | null) =>
+          outcome !== null && outcome.kind === "graph" && outcome.started.length === 0
+            ? store
+                .postEvent(
+                  scope,
+                  `post:${input.requestId}`,
+                  encodeJsonString({
+                    type: "post",
+                    message: `post:${input.requestId}`,
+                    text: body.text,
+                    createdBy: "user",
+                  }),
+                )
+                .pipe(Effect.ignore)
+            : Effect.void;
+        if (Scheduler.isSimple(body.text)) {
+          const delivery = Effect.forEach(
+            recipients,
+            (member) =>
+              bridge.deliver({
                 environmentId,
+                workspace,
+                room: scope.room,
+                // The stable anchor keeps the delivery identity independent of the retry
+                // requestId, so fresh ids still dedupe through reserve/claim.
+                message:
+                  body.deliveryFrom === undefined
+                    ? `post:${input.requestId}`
+                    : `post:deliver:${body.deliveryFrom}`,
+                text: body.text,
+                member,
+                attempt: 1,
                 projectId,
                 modelSelection,
                 branch: null,
                 worktreePath: null,
                 createdBy: "user",
                 creationSource: "web",
-                // Auto-routing picks own the manual breakdown instead of members[0].
-                recipients,
-              })
-              .pipe(Effect.asVoid);
-        if (body.deliveryFrom === undefined) {
-          yield* delivery.pipe(
-            Effect.catch(() =>
-              Effect.logWarning("Team post recorded but delivery failed; recovery will reconcile."),
-            ),
-          );
+              }),
+            { discard: false },
+          ).pipe(Effect.asVoid);
+          if (body.deliveryFrom === undefined) {
+            yield* delivery.pipe(
+              Effect.catch(() =>
+                Effect.logWarning(
+                  "Team post recorded but delivery failed; recovery will reconcile.",
+                ),
+              ),
+            );
+          } else {
+            // A parked-request delivery must never fake success: the failure propagates, the
+            // row stays team-ready, and the client's deliveryPending banner stays retryable.
+            yield* delivery.pipe(Effect.mapError(toDeskError));
+            yield* store.markDelivered(workspace, scope.room, body.deliveryFrom);
+          }
         } else {
-          // A parked-request delivery must never fake success: the failure propagates, the
-          // row stays team-ready, and the client's deliveryPending banner stays retryable.
-          yield* delivery.pipe(Effect.mapError(toDeskError));
-          yield* store.markDelivered(workspace, scope.room, body.deliveryFrom);
+          const dispatch = scheduler.dispatch({
+            scope,
+            text: body.text,
+            requestId: input.requestId,
+            members: memberRefs(roster),
+            leader: roster.leader,
+            environmentId,
+            projectId,
+            modelSelection,
+            branch: null,
+            worktreePath: null,
+            createdBy: "user",
+            creationSource: "web",
+            // Auto-routing picks own the manual breakdown instead of members[0].
+            recipients,
+          });
+          if (body.deliveryFrom === undefined) {
+            yield* dispatch.pipe(
+              Effect.tap((outcome) => postEvent(outcome)),
+              Effect.catch(() =>
+                Effect.logWarning(
+                  "Team post recorded but delivery failed; recovery will reconcile.",
+                ),
+              ),
+            );
+          } else {
+            const outcome = yield* dispatch.pipe(Effect.mapError(toDeskError));
+            yield* postEvent(outcome);
+            yield* store.markDelivered(workspace, scope.room, body.deliveryFrom);
+          }
         }
         return yield* receipt();
       }

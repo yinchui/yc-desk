@@ -280,3 +280,38 @@ test("C14 相同 runId 的增量合并到同一条消息，原始事件 id 保�
     expect.objectContaining({ eventId: "delta-3", text: "other" }),
   ]);
 });
+
+test("YC Desk 发送后等待中的用户消息事件立即投影为 You 消息", () => {
+  const rows = deskTimelineRows(
+    [
+      deskEvent({
+        id: "post:req-1",
+        seq: 4,
+        kind: "event",
+        body: {
+          type: "post",
+          message: "post:req-1",
+          text: "我需要一份实验方案",
+          createdBy: "user",
+        },
+      }),
+    ],
+    [],
+  );
+  expect(rows).toEqual([
+    {
+      kind: "message",
+      seq: 4,
+      eventId: "post:req-1",
+      eventIds: ["post:req-1"],
+      sender: "you",
+      text: "我需要一份实验方案",
+      replyTo: null,
+      route: null,
+      taskId: null,
+      taskState: null,
+      artifact: null,
+      run: null,
+    },
+  ]);
+});

@@ -137,6 +137,23 @@ export function deskTimelineRows(
     const record = bodyRecord(event);
     if (record === null) continue;
     switch (record.type) {
+      case "post": {
+        rows.push({
+          kind: "message",
+          seq: event.seq,
+          eventId: event.id,
+          eventIds: [event.id],
+          sender: "you",
+          text: bodyString(record, "text") ?? "",
+          replyTo: null,
+          route: null,
+          taskId: null,
+          taskState: null,
+          artifact: null,
+          run: null,
+        });
+        continue;
+      }
       case "handoff": {
         const reason = bodyString(record, "kind") ?? "";
         rows.push({
