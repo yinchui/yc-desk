@@ -479,6 +479,14 @@ export class TeamStore extends Context.Service<
       revision: number,
       error: string,
     ) => Effect.Effect<TaskRecord, TeamStoreError>;
+    /** queued|blocked -> failed, for cancelling work that never started. */
+    readonly cancelTask: (
+      scope: TeamScope,
+      id: string,
+      attempt: number,
+      revision: number,
+      error: string,
+    ) => Effect.Effect<TaskRecord, TeamStoreError>;
     /** review -> accepted (no attempt bump) or review -> queued (attempt + 1). */
     readonly reviewTask: (
       scope: TeamScope,
@@ -1300,6 +1308,56 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const cancelTask = Effect.fn("TeamStore.cancelTask")(function* (
+    scope: TeamScope,
+    id: string,
+    attempt: number,
+    revision: number,
+    error: string,
+  ) {
+    return yield* sql.withTransaction(
+      Effect.gen(function* () {
+        const task = yield* loadTask(scope, id);
+        if (task.attempt !== attempt) return task;
+        if (task.revision !== revision) {
+          return yield* new TeamStoreTaskRevisionConflictError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            revision,
+            actual: task.revision,
+          });
+        }
+        if (task.state === "failed") return task;
+        if (task.state !== "queued" && task.state !== "blocked") {
+          return yield* new TeamStoreTaskStateError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            state: task.state,
+            expected: "queued|blocked",
+          });
+        }
+        const updated = yield* updateTaskRow(
+          scope,
+          id,
+          revision,
+          taskBodyOf({ ...task, state: "failed", error }),
+        );
+        if (updated.length === 0) {
+          return yield* new TeamStoreTaskRevisionConflictError({
+            workspace: scope.workspace,
+            room: scope.room,
+            id,
+            revision,
+            actual: task.revision,
+          });
+        }
+        return { ...task, state: "failed" as const, error, revision: updated[0]!.revision };
+      }),
+    );
+  });
+
   const claimTaskAndReserve = Effect.fn("TeamStore.claimTaskAndReserve")(function* (
     input: ClaimTaskReserveInput,
   ) {
@@ -1527,6 +1585,7 @@ const make = Effect.gen(function* () {
     startTask,
     finishTask,
     failTask,
+    cancelTask,
     reviewTask,
     claimTaskAndReserve,
     stopTask,

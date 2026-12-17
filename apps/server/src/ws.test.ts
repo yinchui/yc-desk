@@ -8145,7 +8145,8 @@ it.effect("C12 任务动作使用服务端任务修订号并拒绝过期尝试",
     };
     assert.strictEqual(t1Body.member, "m2");
     assert.strictEqual(t1Body.attempt, 2);
-    assert.strictEqual(t1Body.state, "queued");
+    // Assign revalidates the queue, so the ready read-only task starts immediately.
+    assert.strictEqual(t1Body.state, "running");
 
     // review: task.reviewer (m1) is advisory; the authenticated local user is the final
     // reviewer, and the task revision is server-resolved as with assign.

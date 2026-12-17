@@ -65,8 +65,13 @@ export function sortTasksForBoard(tasks: ReadonlyArray<DeskTaskSnapshot>): DeskT
 const REASSIGNABLE_TASK_STATES: ReadonlySet<string> = new Set(["queued", "failed", "blocked"]);
 /** A retry is a same-member reassign: failed or blocked tasks only. */
 const RETRYABLE_TASK_STATES: ReadonlySet<string> = new Set(["failed", "blocked"]);
-/** Stop targets a claimed or running attempt. */
-const STOPPABLE_TASK_STATES: ReadonlySet<string> = new Set(["claimed", "running"]);
+/** Stop interrupts a claimed/running attempt or cancels a queued/blocked task. */
+const STOPPABLE_TASK_STATES: ReadonlySet<string> = new Set([
+  "claimed",
+  "running",
+  "queued",
+  "blocked",
+]);
 
 export function canReassignTask(task: Pick<DeskTaskSnapshot, "state">, paused: boolean): boolean {
   return !paused && REASSIGNABLE_TASK_STATES.has(task.state);
@@ -140,8 +145,16 @@ export function applyAssignReceipt(task: DeskTaskSnapshot, memberId: string): De
   };
 }
 
-/** Stop receipt: the task shows stopping until the provider's terminal stop confirms. */
+/** Stop receipt: active tasks show stopping; never-started tasks become failed/stopped. */
 export function applyStopReceipt(task: DeskTaskSnapshot): DeskTaskSnapshot {
+  if (task.state === "queued" || task.state === "blocked") {
+    return {
+      ...task,
+      state: "failed",
+      error: "stopped",
+      revision: task.revision + 1,
+    };
+  }
   return { ...task, state: "stopping", revision: task.revision + 1 };
 }
 

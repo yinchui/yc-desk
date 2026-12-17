@@ -949,6 +949,7 @@ const make = Effect.gen(function* () {
           revision: current.revision,
           member: body.memberId,
         });
+        yield* revalidateQueue(scope, environmentId, projectId);
         return yield* receipt();
       }
       case "approve": {
@@ -1069,6 +1070,7 @@ const make = Effect.gen(function* () {
           }
           // "stopping" commits the stop; "terminal" marks the already-ended run failed.
           // Both are true outcomes, never a false success.
+          yield* revalidateQueue(scope, environmentId, projectId);
         }
         return yield* receipt();
       }
@@ -1085,6 +1087,8 @@ const make = Effect.gen(function* () {
             `Resume denied for task(s) ${result.denied.join(", ")}; the room stays paused.`,
           );
         }
+        // Reopening the room must re-adjudicate and drain the tasks queued while paused.
+        yield* revalidateQueue(scope, environmentId, ProjectId.make(input.projectId));
         return yield* receipt();
       }
       case "review": {
@@ -1119,6 +1123,8 @@ const make = Effect.gen(function* () {
             `Task ${body.taskId} was already reviewed or moved; re-read before reviewing again.`,
           );
         }
+        // Accepting/rejecting can unblock dependants or requeue the rejected task.
+        yield* revalidateQueue(scope, environmentId, ProjectId.make(input.projectId));
         return yield* receipt();
       }
     }

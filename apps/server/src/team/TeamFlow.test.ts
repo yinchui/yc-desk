@@ -1070,6 +1070,73 @@ it.effect("YC Desk 连续发送两条非问句消息各自生成任务并投递�
   }).pipe(Effect.provide(sqlite)),
 );
 
+it.effect("YC Desk 排队任务可停止且恢复团队后自动排水启动", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const sql = yield* SqlClient.SqlClient;
+    const state = makeFakeState();
+    return yield* withStack(
+      state,
+      undefined,
+      Effect.gen(function* () {
+        const service = yield* TeamService.TeamService;
+        const store = yield* TeamStore.TeamStore;
+        yield* seedTeamWorkspace(["m1"], "m1");
+        // Pause the room so the next complex request stays queued.
+        yield* service.command(
+          deskCommandPayload({ requestId: "pause-1", action: "stop", body: {} }),
+          DESK_CTX,
+        );
+        yield* service.command(
+          deskCommandPayload({
+            requestId: "q-1",
+            revision: 0,
+            body: { text: "排队任务一", to: ["m1"], auto: false, modelSelection: TEST_MODEL },
+          }),
+          DESK_CTX,
+        );
+        assert.strictEqual(state.sendCalls, 0);
+        const queued = (yield* store.readTasks(SCOPE)).find((task) => task.title === "排队任务一");
+        assert.isDefined(queued);
+        assert.strictEqual(queued?.state, "queued");
+        // Stop the never-started task: it is cancelled in place (not a false stopping).
+        const stopped = yield* service.command(
+          deskCommandPayload({
+            requestId: "cancel-q-1",
+            revision: 0,
+            action: "stop",
+            body: { taskId: queued!.id, attempt: queued!.attempt },
+          }),
+          DESK_CTX,
+        );
+        assert.strictEqual(stopped.id, "cancel-q-1");
+        const failed = yield* store.readTask(SCOPE, queued!.id);
+        assert.strictEqual(failed.state, "failed");
+        assert.strictEqual(failed.error, "stopped");
+        // A second task queued while paused starts when the room is resumed.
+        yield* service.command(
+          deskCommandPayload({
+            requestId: "q-2",
+            revision: 0,
+            body: { text: "排队任务二", to: ["m1"], auto: false, modelSelection: TEST_MODEL },
+          }),
+          DESK_CTX,
+        );
+        assert.strictEqual(state.sendCalls, 0);
+        yield* service.command(
+          deskCommandPayload({ requestId: "resume-1", action: "resume", body: {} }),
+          DESK_CTX,
+        );
+        const started = (yield* store.readTasks(SCOPE)).find((task) => task.title === "排队任务二");
+        assert.isDefined(started);
+        assert.strictEqual(started?.state, "running");
+        assert.strictEqual(state.sendCalls, 1);
+      }),
+      sql,
+    );
+  }).pipe(Effect.provide(sqlite)),
+);
+
 it.effect("C16 无负责人固定点名只投点名成员；自动路由歧义等待不投递", () =>
   Effect.gen(function* () {
     yield* runMigrations();

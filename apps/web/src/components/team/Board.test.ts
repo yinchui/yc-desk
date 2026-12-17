@@ -193,6 +193,8 @@ test("C15 动作有效性谓词与任务状态、暂停标记绑定", () => {
   // Stop targets the active attempt only; review gates accept/reject.
   expect(canStopTask(claimed, false)).toBe(true);
   expect(canStopTask(running, false)).toBe(true);
+  expect(canStopTask(queued, false)).toBe(true);
+  expect(canStopTask(blocked, false)).toBe(true);
   expect(canStopTask(review, false)).toBe(false);
   expect(canReviewTask(review, false)).toBe(true);
   expect(canReviewTask(queued, false)).toBe(false);
@@ -271,6 +273,11 @@ test("C15 收据后投影：改派、停止、验收与退回都推进 revision 
   expect(stopped.state).toBe("stopping");
   expect(stopped.revision).toBe(5);
   expect(stopped.attempt).toBe(1);
+
+  const cancelled = applyStopReceipt(deskTask({ id: "t2", state: "queued", revision: 2 }));
+  expect(cancelled.state).toBe("failed");
+  expect(cancelled.error).toBe("stopped");
+  expect(cancelled.revision).toBe(3);
 
   const accepted = applyReviewReceipt(
     deskTask({ id: "t1", state: "review", attempt: 2, revision: 3 }),

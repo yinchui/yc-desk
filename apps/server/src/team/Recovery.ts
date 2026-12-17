@@ -281,6 +281,13 @@ const make = Effect.gen(function* () {
 
   const cancel = Effect.fn("Recovery.cancel")(function* (input: CancelInput) {
     const task = yield* store.readTask(input.scope, input.taskId);
+    if (task.state === "queued" || task.state === "blocked") {
+      // A task that never started is cancelled in place; its lease is released only on this
+      // confirmed terminal transition.
+      yield* store.cancelTask(input.scope, task.id, task.attempt, task.revision, "stopped");
+      yield* leases.release(leaseKey(input.scope, task.id), { terminal: true });
+      return { id: task.id, kind: "terminal" as const };
+    }
     if (task.state !== "claimed" && task.state !== "running") {
       return task.state === "stopping"
         ? { id: task.id, kind: "stopping" as const }
